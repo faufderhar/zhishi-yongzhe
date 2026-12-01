@@ -28,7 +28,11 @@ export function selectQuestions(opts: {
   const { pool, fallback, n, kind, due = [], recentCorrect = new Set(), rnd = Math.random } = opts;
   const out: Question[] = [], used = new Set<string>();
   const nReview = Math.min(due.length, Math.round(n * 0.2));
-  for (const q of shuffle(due, rnd).slice(0, nReview)) { out.push(q); used.add(q.key); }
+  const dueEligible = due.filter(q => q.difficulty <= (opts.maxDifficulty ?? 5));
+  for (const q of shuffle(dueEligible, rnd)) {
+    if (out.length >= nReview) break;
+    if (!used.has(q.key)) { out.push(q); used.add(q.key); }
+  }
   const pick = (src: Question[], target: number, count: number) => {
     const cand = shuffle(src.filter(q => !used.has(q.key) && q.difficulty <= (opts.maxDifficulty ?? 5)), rnd);
     cand.sort((a, b) => (opts.rank ? opts.rank(a) - opts.rank(b) : 0) || Math.abs(a.difficulty - target) - Math.abs(b.difficulty - target) || (+recentCorrect.has(a.key)) - (+recentCorrect.has(b.key)));
@@ -68,12 +72,14 @@ export function spreadTemplates<T extends { key: string; tags: string[]; templat
 /** r15 策划：错题复习——前 2 题不出；之后穿插，每 4 题最多 1 道（多出的复习题这局不出） */
 export function spaceReviews<T>(list: T[], isRev: (x: T) => boolean): T[] {
   const non = list.filter(x => !isRev(x)), rev = list.filter(isRev), out: T[] = [];
+  const nonCount = non.length;
   let next = 2;
   while (non.length || rev.length) {
     if (rev.length && out.length >= next) { out.push(rev.shift()!); next = out.length + 3; }
     else if (non.length) out.push(non.shift()!);
     else break;
   }
+  if (nonCount < 2 && rev.length) out.push(...rev);
   return out;
 }
 /** r15 回合制取题闸门：现在能不能出复习题（已出 shown 道，最近一道复习题在第 lastRev 道，-1 = 还没出过） */

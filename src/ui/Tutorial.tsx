@@ -27,7 +27,7 @@ export function KinderTutorial({ c, onDone }: { c: Character; onDone: () => void
   const cur = QS[step - 1];
   useEffect(() => { if (done) return; timers.current.forEach(clearTimeout); timers.current = []; speak(cur.say); later(7000, () => speak(cur.q)); }, [step, done]);
   const right = () => {
-    if (done) return; setLit(l => l + 1);
+    if (done) return; setWig(false); setLit(l => l + 1);
     if (step < 3) { setStep(step + 1); return; }
     setDone(true); timers.current.forEach(clearTimeout); speak('练习完成，开始闯关啦！'); later(0, () => { offs.current.push(afterVoiceThen(2000, 6000, onDone)); });   // r15.4.4：读完再进关（至少 2 s，最多 6 s）
   };

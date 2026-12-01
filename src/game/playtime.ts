@@ -10,11 +10,15 @@ export interface DayUsage { used: number; bonus: number; wrap?: number; wrapTail
  *  取消过：取消时留下的已用部分 spent 不再是「叠加在任何上限之外的额度」，而是把今天上限定在 capAt：effSpent = clamp(capAt − 现在的每日上限, 0, spent)；
  *  旧记录没有 capAt：effSpent = min(spent, max(0, used − wrap − 每日上限))。取消后又加的时间（bonus − spent）照常叠加。
  *  limitSec = 每日上限秒数（不含加时）；0 / Infinity = 不限 → 原样返回 bonus（不限时用不到） */
+function effSpent(r: DayUsage, limitSec: number): number {
+  const sp = Math.min(r.bonus, Math.max(0, r.spent ?? 0));
+  if (!sp || !(limitSec > 0) || !Number.isFinite(limitSec)) return sp;
+  return r.capAt !== undefined ? Math.max(0, Math.min(sp, r.capAt - limitSec)) : Math.min(sp, Math.max(0, r.used - (r.wrap ?? 0) - limitSec));
+}
 export function effBonus(r: DayUsage | undefined, limitSec: number): number {
   if (!r || !(r.bonus > 0)) return 0;
   const sp = Math.min(r.bonus, Math.max(0, r.spent ?? 0)); if (!sp || !(limitSec > 0) || !Number.isFinite(limitSec)) return r.bonus;
-  const effSp = r.capAt !== undefined ? Math.max(0, Math.min(sp, r.capAt - limitSec)) : Math.min(sp, Math.max(0, r.used - (r.wrap ?? 0) - limitSec));
-  return r.bonus - sp + effSp;
+  return r.bonus - sp + effSpent(r, limitSec);
 }
 /** r16 较真家长：加时取消后，单独一行写已用掉的加时 */
 export const SPENT_LINE = (sec: number) => `今天加时已用 ${fmtMS(sec)}（剩余部分已取消）`;
@@ -64,21 +68,27 @@ export function bonusUsedSec(r: DayUsage | undefined, limitSec: number): number 
   if (!r || !(r.bonus > 0)) return 0;
   /* r15.4.3 较真家长 P2-4：取消时已经认定用掉的那部分加时固定下来（上限改大后不再变回「没用的 4:14，可以取消」） */
   const sp = Math.min(r.bonus, Math.max(0, r.spent ?? 0)); if (!(limitSec > 0) || !Number.isFinite(limitSec)) return sp;
+  const effSp = effSpent(r, limitSec);
+  const eff = r.bonus - sp + effSp;
   /* r15.4.2 技术QA P3-6：刚走完、之后还没继续玩的那段收尾（wrapTail）不算「加时已用」——收尾走完后 +10 再立刻取消，
      以前会把「收尾 3:00」改记成「加时已用 3:00」。收尾之后孩子又用加时玩了，那段收尾已经按「加的时间先抵掉超出的部分」用掉了加时，照旧算 */
-  const ex = Math.max(0, r.used - (limitSec + r.bonus)); const curWrap = Math.max(Math.min(GRACE_SEC, ex, r.wrap ?? ex), Math.min(GRACE_SEC, r.wrapTail ?? 0));
-  return Math.max(sp, Math.min(r.bonus, Math.max(0, r.used - curWrap - limitSec)));
+  const ex = Math.max(0, r.used - (limitSec + eff)); const curWrap = Math.max(Math.min(GRACE_SEC, ex, r.wrap ?? ex), Math.min(GRACE_SEC, r.wrapTail ?? 0));
+  const newUsed = Math.min(Math.max(0, r.bonus - sp), Math.max(0, r.used - curWrap - (limitSec + effSp)));
+  return sp + newUsed;
 }
 /** r11：取消今天的临时加时。r15.4.1 较真家长：只取消还没用的部分，已经用掉的加时留下（以前整笔清零，已玩的加时时间全被算成「收尾」，家长页出现「收尾 23:00」）。
  *  limitSec = 取消时家长看到的每日上限秒数（不含加时）；不传 / 不限 = 整笔取消 */
 /** r15.4.2 较真家长：取消确认框用——这次会取消多少、取消后今天还能玩多久（秒；Infinity = 不限） */
 export function cancelPreview(r: DayUsage | undefined, limitSec: number): { cancel: number; leftAfter: number } {
-  if (!r) return { cancel: 0, leftAfter: limitSec > 0 ? limitSec : Infinity }; const bu = bonusUsedSec(r, limitSec);
-  return { cancel: Math.max(0, r.bonus - bu), leftAfter: limitSec > 0 && Number.isFinite(limitSec) ? Math.max(0, limitSec + bu - r.used) : Infinity };
+  if (!r) return { cancel: 0, leftAfter: limitSec > 0 ? limitSec : Infinity };
+  const sp = Math.min(r.bonus, Math.max(0, r.spent ?? 0)), bu = bonusUsedSec(r, limitSec), newUsed = Math.max(0, bu - sp);
+  const effSp = limitSec > 0 && Number.isFinite(limitSec) ? effSpent(r, limitSec) : 0;
+  return { cancel: Math.max(0, r.bonus - bu), leftAfter: limitSec > 0 && Number.isFinite(limitSec) ? Math.max(0, limitSec + effSp + newUsed - r.used) : Infinity };
 }
-export function cancelBonus(u: Usage, day: string, limitSec = 0): Usage { const r = u[day]; if (!r) return u; const bu = bonusUsedSec(r, limitSec); const { spent: _s, capAt: _c, ...r0 } = r; void _s; void _c;
-  /* r16 较真家长 1：记下取消时的今天上限 capAt（每日上限 + 已用加时）；不限时不记 */
-  const capAt = bu > 0 && limitSec > 0 && Number.isFinite(limitSec) ? limitSec + bu : undefined;
+export function cancelBonus(u: Usage, day: string, limitSec = 0): Usage { const r = u[day]; if (!r) return u; const sp = Math.min(r.bonus, Math.max(0, r.spent ?? 0)); const bu = bonusUsedSec(r, limitSec); const newUsed = Math.max(0, bu - sp); const { spent: _s, capAt: oldCap, ...r0 } = r; void _s;
+  /* r16 较真家长 1：记下取消时的今天上限 capAt（每日上限 + 已用加时）；不限时不覆盖已有 capAt */
+  const effSp = limitSec > 0 && Number.isFinite(limitSec) ? effSpent(r, limitSec) : 0;
+  const capAt = bu > 0 ? (limitSec > 0 && Number.isFinite(limitSec) ? (newUsed > 0 || oldCap === undefined ? limitSec + effSp + newUsed : oldCap) : oldCap) : undefined;
   return { ...u, [day]: { ...r0, bonus: bu, ...(bu > 0 ? { spent: bu } : {}), ...(capAt !== undefined ? { capAt } : {}), ...(r.bonus > bu ? { cancelled: 1 as const } : {}) } }; }
 /** r15.4.3 较真家长 P2-4：今天的加时是不是全是「取消后留下的已用部分」（显示「加时已取消」而不是「今天已加」） */
 export const bonusAllSpent = (r: { bonus: number; spent?: number } | undefined) => !!r && r.bonus > 0 && (r.spent ?? 0) >= r.bonus;
@@ -115,7 +125,7 @@ export function splitUsed(used: number, base: number, wrapRec?: number): { play:
 /** 收尾还能走多少毫秒：3 分钟，但已经计进去的超时部分要扣掉（用时每 5 秒结算一次，进入收尾时可能已多计了几秒） */
 export function graceBudgetMs(used: number, base: number, G = GRACE_MS): number {
   if (!Number.isFinite(base)) return G;
-  return Math.max(0, Math.min(G, (base + GRACE_SEC - used) * 1000));
+  return Math.max(0, Math.min(G, (base + G / 1000 - used) * 1000));
 }
 /** r16.2 较真家长：「按今天上限 9:16」像钟点 → 写成时长「9 分 16 秒」「1 小时 5 分」 */
 export function fmtDur(s: number): string {

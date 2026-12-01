@@ -34,15 +34,10 @@ export const bandConfig = (g: GradeKey) => BANDS[bandOf(g)];
 export const PROFILE_GRADES: GradeKey[] = ['K1', 'K2', 'K3', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12'];   // r16 R-1：+中班 K2、初二 8、高二 11；r17.1：+大班 K3、初三 9、高三 12（15 个年级全开）
 /* r16 第 10 步：科目 / 册别隐藏挪到 game/visibility.ts（FORCE_HIDDEN 强制隐藏 + 题量门槛自动隐藏） */
 
-const READING_SUBJECTS = new Set(['语文', '英语', '历史', '道德与法治', '政治', '地理']);
-export const isReading = (q: Question) => READING_SUBJECTS.has(q.subject) && q.question.replace(/\$[^$]*\$/g, 'x').length >= 40;
 export const isCalc = (q: Question) => ['数学', '物理', '化学', '科学'].includes(q.subject) && (q.type === '填空' || /计算|求|多少|=\s*\?|＝/.test(q.question));
 /**
- * 每题时限（秒），0 = 不限时。题目 time 字段优先。
- * G1 30；G2 25；G3 20（阅读类 40、计算 45）；初中 45（理科计算 60）；高中 90（理科计算 120）；幼儿园不限时
- */
-/** 答题时限（策划 r7）：小班不限时；1–2 年级 40s；3–4 年级 30s；5–6 年级 25s；初一 25s；高一 30s。
-    计算题、填空题 ×1.5；家长页「时限宽松」再 ×1.5（叠加）。多步题按每一小问计时（调用方按小问传入）。 */
+ * 答题时限（策划 r7）：小班不限时；1–2 年级 40s；3–4 年级 30s；5–6 年级 25s；初一 25s；高一 30s。
+ * 计算题、填空题 ×1.5；家长页「时限宽松」再 ×1.5（叠加）。多步题按每一小问计时（调用方按小问传入）。 */
 export const BASE_LIMIT: Record<Band, number> = { K: 0, G1: 40, G2: 30, G3: 25, J: 25, H: 30 };
 export const timePrefs = { lenient: false };
 export function timeLimitFor(q: Question, band: Band, opts: { g1NoLimit?: boolean; lenient?: boolean } = {}): number {

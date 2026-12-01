@@ -6,7 +6,7 @@ const KEY = 'zy.activeTab';
 export const TAB_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 type L = (active: boolean) => void;
 const ls: L[] = []; let active = true;
-const bc: BroadcastChannel | null = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('zy-tab') : null;
+const bc: BroadcastChannel | null = (() => { try { return typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('zy-tab') : null; } catch { return null; } })();
 const set = (v: boolean) => { if (v === active) return; active = v; setInactive(!v); ls.forEach(f => f(v)); };
 export const isActiveTab = () => active;
 export function claimTab() { try { localStorage.setItem(KEY, JSON.stringify({ id: TAB_ID, at: Date.now() })); } catch { /* */ } bc?.postMessage({ t: 'claim', id: TAB_ID }); set(true); }

@@ -7,7 +7,7 @@ export function parseCSV(text: string): string[][] {
     if (q) {
       if (c === '"') { if (s[i + 1] === '"') { cell += '"'; i++; } else q = false; }
       else cell += c;
-    } else if (c === '"') q = true;
+    } else if (c === '"' && cell === '') q = true;
     else if (c === ',') { row.push(cell); cell = ''; }
     else if (c === '\n' || c === '\r') {
       if (c === '\r' && s[i + 1] === '\n') i++;
@@ -25,14 +25,27 @@ export function csvToQuestions(text: string): any[] {
   return rows.map(r => {
     const o: Record<string, string> = {};
     h.forEach((k, i) => { o[k] = (r[i] ?? '').trim(); });
+    const cols = 'ABCDEF';
+    const hasImg = [...cols].some(L => h.includes(L + '_image'));
+    const hasAud = [...cols].some(L => h.includes(L + '_audio'));
+    let lastOpt = -1;
+    for (let i = 0; i < cols.length; i++) {
+      const L = cols[i];
+      if (o[L] || o[L + '_image'] || o[L + '_audio']) lastOpt = i;
+    }
     const options: any[] = [];
-    for (const L of 'ABCDEF') if (o[L] || o[L + '_image']) options.push({ text: o[L] ?? '', image: o[L + '_image'] ?? '', audio: o[L + '_audio'] ?? '' });
-    const q: any = { ...o, options, tags: (o.tag ?? '').split('|').map(s => s.trim()).filter(Boolean) };
+    for (let i = 0; i <= lastOpt; i++) {
+      const L = cols[i];
+      options.push({
+        text: o[L] ?? '',
+        ...(hasImg ? { image: o[L + '_image'] ?? '' } : {}),
+        ...(hasAud ? { audio: o[L + '_audio'] ?? '' } : {}),
+      });
+    }
+    const q: any = { ...o, options, ...(h.includes('tags') || h.includes('tag') ? { tags: (o.tags || o.tag || '').split('|').map(s => s.trim()).filter(Boolean) } : {}) };
     for (const L of 'ABCDEF') { delete q[L]; delete q[L + '_image']; delete q[L + '_audio']; }
-    if (o.type === '填空') q.answer = o.answer.split('|').map(s => s.trim()).filter(Boolean);
-    if (o.difficulty) q.difficulty = Number(o.difficulty); else delete q.difficulty;
-    for (const k of ['tolerance', 'time']) if (!o[k]) delete q[k];
-    if (!o.status) delete q.status;
+    if (o.type === '填空') q.answer = (o.answer ?? '').split('|').map(s => s.trim()).filter(Boolean);
+    if (o.difficulty) q.difficulty = Number(o.difficulty);
     return q;
   });
 }

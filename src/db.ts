@@ -1,36 +1,13 @@
 /* IndexedDB：kv（设置/档案/进度/时长）、wrong（错题本）、answers（答题记录）、bank（家长导入的题，覆盖内置题） */
-import { openDB, type IDBPDatabase } from 'idb';
+import { db, safe, safeW, STORES, STORAGE_ERROR, getKV, getKVStrict, setKV } from './dbCore';
+export { STORES, STORAGE_ERROR, getKV, getKVStrict, setKV };
 import type { WrongEntry } from './game/wrongbook';
 import { findVault, findRec, writeRec, writeLocal, writeCache, readLocal, normCode, type PinVault } from './game/pinVault';
 import { backupVault, mergePin } from './game/backupPin';
 import { sanitizeData } from './game/sanitize';
-import { verifyPin, freshLocks, LOCK_KEYS_ALL } from './game/pin';
-import { beginRestoring } from './runtimeFlags';
+import { verifyPin, freshLocks, LOCK_KEYS_ALL, loadLock, lockLeft, LK_IMPORT, PIN_MARK } from './game/pin';
+import { beginRestoring, setRestoring } from './runtimeFlags';
 export interface AnswerRecord { profileId: string; questionId: string; correct: boolean; at: number; subject?: string }
-const DB = 'zhishi-yongzhe';
-export const STORES = ['kv', 'answers', 'wrong', 'bank'] as const;
-let dbp: Promise<IDBPDatabase> | null = null;
-function db() {
-  if (!dbp) dbp = openDB(DB, 2, {
-    upgrade(d, old) {
-      if (old < 1) {
-        d.createObjectStore('kv');
-        d.createObjectStore('answers', { autoIncrement: true }).createIndex('byProfile', 'profileId');
-      }
-      if (old < 2) {
-        d.createObjectStore('wrong', { keyPath: 'id' }).createIndex('byProfile', 'profileId');
-        d.createObjectStore('bank', { keyPath: 'key' });
-      }
-    },
-  });
-  return dbp;
-}
-const safe = async <T>(f: () => Promise<T>, dflt: T): Promise<T> => { try { return await f(); } catch (e) { console.warn('IDB', e); return dflt; } };
-/** 写入失败不再静默：广播 zy-storage-error，界面给家长可见提示（技术QA P1-4） */
-export const STORAGE_ERROR = 'zy-storage-error';
-const safeW = async (f: () => Promise<void>): Promise<boolean> => {
-  try { await f(); return true; } catch (e) { console.warn('IDB write', e); try { window.dispatchEvent(new CustomEvent(STORAGE_ERROR, { detail: String((e as Error)?.name ?? e) })); } catch { /* */ } return false; }
-};
 /** 每个档案最多保留最近 ANSWER_CAP 条答题记录（防止无限增长） */
 export const ANSWER_CAP = 5000;
 export const recordAnswer = (r: AnswerRecord) => safeW(async () => { const d = await db(); await d.add('answers', r); });
@@ -66,10 +43,6 @@ export const deleteProfileData = (pid: string, kvKeys: string[]) => safeW(async 
   for (const s of ['wrong', 'answers'] as const) { const idx = tx.objectStore(s).index('byProfile'); for (const k of await idx.getAllKeys(pid)) await tx.objectStore(s).delete(k); }
   await tx.done;
 });
-export const getKV = <T>(k: string) => safe<T | undefined>(async () => (await db()).get('kv', k), undefined);
-/** r10：读失败时抛错（区分「没读到」和「确实没有」） */
-export const getKVStrict = async <T>(k: string): Promise<T | undefined> => (await db()).get('kv', k);
-export const setKV = (k: string, v: unknown) => safeW(async () => { await (await db()).put('kv', v, k); });
 export const answersOf = (pid: string) => safe<AnswerRecord[]>(async () => (await db()).getAllFromIndex('answers', 'byProfile', pid), []);
 export const wrongOf = (pid: string) => safe<WrongEntry[]>(async () => (await db()).getAllFromIndex('wrong', 'byProfile', pid), []);
 export const putWrong = (e: WrongEntry) => safeW(async () => { await (await db()).put('wrong', e); });
@@ -81,18 +54,21 @@ export const putImported = (qs: any[]): Promise<boolean> => safeW(async () => {
   for (const q of qs) await tx.store.put(q);
   await tx.done;
 });
-export const clearImported = () => safe(async () => { await (await db()).clear('bank'); }, undefined);
+export const clearImported = (): Promise<boolean> => safeW(async () => { await (await db()).clear('bank'); });
 
 /** 备份：导出全部数据为 JSON */
 export async function exportAll() {
   const d = await db();
+  const tx = d.transaction([...STORES], 'readonly');
   const out: Record<string, unknown> = {};
   for (const s of STORES) {
+    const st = tx.objectStore(s);
     if (s === 'kv' || s === 'answers') {
-      const keys = await d.getAllKeys(s); const vals = await d.getAll(s);
+      const [keys, vals] = await Promise.all([st.getAllKeys(), st.getAll()]);
       out[s] = keys.map((k, i) => [k, vals[i]]);
-    } else out[s] = await d.getAll(s);
+    } else out[s] = await st.getAll();
   }
+  await tx.done;
   const pin = await currentPin();   // r12：备份带上家长密码哈希和恢复码哈希
   const rec = pin.vault?.recHash ?? await findRec(undefined, [], getKV);   // r12 R11-3：恢复码独立副本也写进备份
   return { app: 'zhishi-yongzhe', format: 1, exportedAt: new Date().toISOString(), ...(pin.vault ? { pin: { ...pin.vault, ...(rec ? { recHash: rec } : {}) } } : {}), ...(rec ? { rec } : {}), stores: out };
@@ -145,30 +121,45 @@ export async function backupSecretOk(data: any, secret: string): Promise<boolean
 }
 /** r14：上一次恢复走的验证方式（结算提示只显示对应的一句） */
 export let lastImportPath: 'backup' | 'current' = 'current';
+const validLocalClock = (c: unknown): { maxSeen: number; locked: boolean; lockedAt?: number; staleReset?: number } | null => {
+  if (!c || typeof c !== 'object' || Array.isArray(c)) return null;
+  const r = c as Record<string, unknown>;
+  if (typeof r.maxSeen !== 'number' || !Number.isFinite(r.maxSeen) || r.maxSeen < 0) return null;
+  return {
+    maxSeen: Math.round(r.maxSeen),
+    locked: r.locked === true,
+    ...(typeof r.lockedAt === 'number' && Number.isFinite(r.lockedAt) && r.lockedAt >= 0 ? { lockedAt: Math.round(r.lockedAt) } : {}),
+    ...(typeof r.staleReset === 'number' && Number.isFinite(r.staleReset) && r.staleReset >= 0 ? { staleReset: Math.round(r.staleReset) } : {}),
+  };
+};
 export async function importAll(data: any, o: { pin?: string; trusted?: boolean; backupSecret?: string } = {}) {
   const { clean } = validateBackup(data);
   // r12：当前有密码 → 先验证；导入后保留当前密码；没有 → 用备份里的密码。等待中的 24 小时重设不被导入取消
   let cur = await currentPin();
-  // r14 较真家长：在「当前密码」框里输了备份时的旧密码 / 恢复码——当前密码不对时再按备份里的密码 / 恢复码验证
-  if (!o.backupSecret && o.pin && cur.vault && !o.trusted && !(await verifyPin(o.pin, cur.vault.pinHash)) && await backupSecretOk(data, o.pin)) o = { ...o, backupSecret: o.pin, pin: undefined };
+  // r14 较真家长：在「当前密码」框里输了备份时的旧密码 / 恢复码——当前密码不对时再按备份里的密码 / 恢复码验证（导入锁未锁定时才允许回退）
+  if (!o.backupSecret && o.pin && cur.vault && !o.trusted && !(await verifyPin(o.pin, cur.vault.pinHash))) {
+    if (lockLeft(await loadLock(LK_IMPORT)) === 0 && await backupSecretOk(data, o.pin)) o = { ...o, backupSecret: o.pin, pin: undefined };
+  }
   const viaBackup = !!o.backupSecret && !o.trusted; lastImportPath = viaBackup ? 'backup' : 'current';
-  if (viaBackup) { if (!(await backupSecretOk(data, o.backupSecret!))) throw new BackupSecretError(); cur = { ...cur, vault: null, pinResetDoneAt: undefined }; }
+  if (viaBackup) { if (lockLeft(await loadLock(LK_IMPORT)) > 0 || !(await backupSecretOk(data, o.backupSecret!))) throw new BackupSecretError(); cur = { ...cur, vault: null, pinResetDoneAt: undefined }; }
   else if (cur.vault && !o.trusted && !(o.pin && await verifyPin(o.pin, cur.vault.pinHash))) throw new NeedPinError(o.pin ? '家长密码不对，没有恢复' : undefined);
   /* r15.1（总管确认 R10-2）：覆盖恢复 = 换成备份里的家长密码和恢复码（4 处副本都写备份的）；只保留本机今天已玩的时长和时钟基准。
      备份里没有密码时保留本机密码（避免恢复后没有密码）。撤销恢复（trusted 快照）照旧。 */
   const bv = backupVault(data, clean.kv as [string, unknown][]);
   if (!o.trusted && bv) cur = { ...cur, vault: null, pinReset: undefined, pinResetDoneAt: undefined };
   /* r15.3 技术QA R152-3：撤销恢复要连家长密码、恢复码（4 处副本）和等待中的重设一起回到恢复前（以前保留了恢复后的密码，和确认框说的不一样） */
-  if (o.trusted && bv) { const st = (clean.kv as [string, any][]).find(r => r[0] === 'settings')?.[1]; cur = { vault: null, pinReset: st?.pinReset, pinResetDoneAt: undefined }; }
+  if (o.trusted) { const st = (clean.kv as [string, any][]).find(r => r[0] === 'settings')?.[1]; cur = { vault: null, pinReset: st?.pinReset, pinResetDoneAt: undefined }; }
   const m = mergePin(clean.kv as [string, unknown][], cur, bv); clean.kv = m.kv;
   if (!o.trusted && bv) clean.kv = (clean.kv as [string, unknown][]).map(([k, v]): [string, unknown] => k === 'settings' && v && typeof v === 'object' ? [k, { ...(v as object), restoredFromAt: data.exportedAt ?? 'unknown', restoredSeen: undefined }] : [k, v]);
   // r14.1：覆盖恢复也保留本机「今天已玩」的时长（和合并一致），防止用旧备份把今天的用时清零
+  let localClock: ReturnType<typeof validLocalClock> = null;
   if (!o.trusted) { const td = (() => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; })();
-    const curKv = new Map<string, unknown>(); { const d0 = await db(); const ks = await d0.getAllKeys('kv'); const vs = await d0.getAll('kv'); ks.forEach((k, i) => curKv.set(String(k), vs[i])); }
+    const curKv = new Map<string, unknown>(); { const d0 = await db(); const rtx = d0.transaction('kv', 'readonly'); const [ks, vs] = await Promise.all([rtx.store.getAllKeys(), rtx.store.getAll()]); await rtx.done; ks.forEach((k, i) => curKv.set(String(k), vs[i])); }
     const keys = new Set([...(clean.kv as [string, unknown][]).map(([k]) => k), ...curKv.keys()].filter(k => k.startsWith('usage:')));
     const kvm = new Map(clean.kv as [string, unknown][]);
     for (const k of keys) { const b = { ...((kvm.get(k) as Record<string, unknown>) ?? {}) }; const c = curKv.get(k) as Record<string, unknown> | undefined; if (c?.[td]) b[td] = c[td]; else delete b[td]; if (kvm.has(k) || c?.[td]) kvm.set(k, b); }
     // r14.1：时钟基准是设备状态，覆盖恢复也保留本机的（以前会写回备份里旧的 / 锁定的 clock）
+    localClock = curKv.has('clock') ? validLocalClock(curKv.get('clock')) : null;
     if (curKv.has('clock')) kvm.set('clock', curKv.get('clock')); else kvm.delete('clock');
     /* r15.4.3 较真家长 P2-1：「上次备份」是本机做过的事，覆盖恢复不能退回「从未备份」——取本机记录、备份里的记录、这份备份的导出时间里最新的一个 */
     { const ex = Date.parse(typeof data.exportedAt === 'string' ? data.exportedAt : ''); const num = (x: unknown) => typeof x === 'number' && Number.isFinite(x) && x > 0 && x <= Date.now() ? x : 0;
@@ -178,46 +169,67 @@ export async function importAll(data: any, o: { pin?: string; trusted?: boolean;
     clean.kv = [...kvm.entries()]; }
   /* r15.3 技术QA R152-4：写库前清洗数字（星星 / 经验 / 时长 / 次数 / 难度 / 时间戳）；不合格的项丢掉 */
   { const sd = sanitizeData(clean); clean.kv = sd.kv; clean.answers = sd.answers; clean.wrong = sd.wrong; }   // r15.4：和合并共用
+  if (!o.trusted && localClock) clean.kv = [...(clean.kv as [string, unknown][]).filter(([k]) => k !== 'clock'), ['clock', localClock]];
   /* r15.4.3 技术QA P3-1：防误入的错误计数 / 锁（家长密码、找回问题、恢复码、取消申请框、导入）是本机状态，覆盖恢复一律清零，不从备份带入——
      家长刚用对的密码 / 备份密码授权了恢复，不能一恢复完就被锁 15 分钟、恢复码框锁 24 小时，也不能留着 fails 4。撤销恢复（trusted）照旧回到恢复前的快照 */
   const zeroLocks = !o.trusted ? freshLocks() : null;
   if (zeroLocks) clean.kv = [...(clean.kv as [string, unknown][]).filter(([k]) => !LOCK_KEYS_ALL.includes(k)), ...Object.entries(zeroLocks)];
   /* r15.4.4 技术QA P3：先竖旗再写库——密码页 1 秒计时器在写锁清零和竖旗之间会把旧锁盖回去（忘记密码页复现） */
   beginRestoring(15e3);   // r16.2：模块内变量（以前是 window.__zyRestoring）
-  const snapshot = await exportAll();
-  const d = await db();
-  const tx = d.transaction([...STORES], 'readwrite');
-  for (const s of STORES) {
-    const st = tx.objectStore(s); await st.clear();
-    const rows = clean[s] ?? [];
-    if (s === 'kv') for (const [k, v] of rows as [string, unknown][]) await st.put(v, k);
-    else if (s === 'answers') for (const [, v] of rows as [unknown, unknown][]) await st.add(v);
-    else for (const v of rows) await st.put(v);
-  }
-  await tx.done;
-  if (zeroLocks) for (const [k, v] of Object.entries(zeroLocks)) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* */ } }
-  writeLocal(m.vault); await writeCache(m.vault); if (m.vault?.recHash) await writeRec(m.vault.recHash, setKV);
-  await setKV('snapshot:last', snapshot);   // 恢复后可「撤销恢复」（策划 T-P1-3）
-  return snapshot;
+  try {
+    const snapshot = await exportAll();
+    const d = await db();
+    const tx = d.transaction([...STORES], 'readwrite');
+    for (const s of STORES) {
+      const st = tx.objectStore(s); await st.clear();
+      const rows = clean[s] ?? [];
+      if (s === 'kv') for (const [k, v] of rows as [string, unknown][]) await st.put(v, k);
+      else if (s === 'answers') for (const [, v] of rows as [unknown, unknown][]) await st.add(v);
+      else for (const v of rows) await st.put(v);
+    }
+    await tx.done;
+    if (zeroLocks) for (const [k, v] of Object.entries(zeroLocks)) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* */ } }
+    writeLocal(m.vault); await writeCache(m.vault); await writeRec(m.vault?.recHash ?? null, setKV);
+    if (!m.vault && !(clean.kv as [string, unknown][]).some(([k]) => k === PIN_MARK)) { try { localStorage.removeItem(PIN_MARK); } catch { /* */ } }
+    await setKV('snapshot:last', snapshot);   // 恢复后可「撤销恢复」（策划 T-P1-3）
+    return snapshot;
+  } catch (e) { setRestoring(false); throw e; }
 }
 
 /** r14 策划：合并导入（只在家长页、已验证当前家长密码后可选）。先自动快照，可一次「撤销」 */
 import { mergeBackup, type MergeIn, type MergeSummary } from './game/merge';
-async function readAllRaw(): Promise<MergeIn> { const d = await db(); const ak = await d.getAllKeys('answers'), av = await d.getAll('answers'); const kk = await d.getAllKeys('kv'), kvv = await d.getAll('kv');
-  return { kv: kk.map((k, i) => [String(k), kvv[i]]), answers: ak.map((k, i) => [k, av[i]]) as MergeIn['answers'], wrong: await d.getAll('wrong'), bank: await d.getAll('bank') }; }
+async function readAllRaw(): Promise<MergeIn> {
+  const d = await db();
+  const tx = d.transaction([...STORES], 'readonly');
+  const [ak, av, kk, kvv, wrong, bank] = await Promise.all([
+    tx.objectStore('answers').getAllKeys(), tx.objectStore('answers').getAll(),
+    tx.objectStore('kv').getAllKeys(), tx.objectStore('kv').getAll(),
+    tx.objectStore('wrong').getAll(), tx.objectStore('bank').getAll(),
+  ]);
+  await tx.done;
+  return { kv: kk.map((k, i) => [String(k), kvv[i]]), answers: ak.map((k, i) => [k, av[i]]) as MergeIn['answers'], wrong, bank };
+}
 /** r15.4 技术QA P2-1：合并前先清洗备份，合并结果写库前再清洗一次（和覆盖恢复同一个 sanitizeData） */
 const cleanIn = (x: MergeIn): MergeIn => sanitizeData(x) as unknown as MergeIn;
 export async function mergePreview(data: any, today: string): Promise<MergeSummary> { const { clean } = validateBackup(data); return mergeBackup(await readAllRaw(), cleanIn(clean as unknown as MergeIn), today).summary; }
 export async function mergeAll(data: any, o: { pin: string; today: string }) {
   const { clean } = validateBackup(data); const cur = await currentPin();
   if (!cur.vault || !(await verifyPin(o.pin, cur.vault.pinHash))) throw new NeedPinError('合并要先输入现在的家长密码');
-  const snapshot = await exportAll();
-  const { out: out0, summary } = mergeBackup(await readAllRaw(), cleanIn(clean as unknown as MergeIn), o.today); const out = cleanIn(out0);
-  const d = await db(); const tx = d.transaction([...STORES], 'readwrite');
-  for (const s of STORES) { const st = tx.objectStore(s); await st.clear();
-    if (s === 'kv') for (const [k, v] of out.kv) await st.put(v, k);
-    else if (s === 'answers') for (const [, v] of out.answers) await st.add(v);
-    else for (const v of (s === 'wrong' ? out.wrong : out.bank)) await st.put(v); }
-  await tx.done; await setKV('snapshot:last', snapshot);
-  return { snapshot, summary };
+  beginRestoring(15e3);
+  try {
+    const snapshot = await exportAll();
+    const rawAll = await readAllRaw();
+    const localClock = validLocalClock(rawAll.kv.find(([k]) => k === 'clock')?.[1]);
+    const { out: out0, summary } = mergeBackup(rawAll, cleanIn(clean as unknown as MergeIn), o.today);
+    out0.kv = out0.kv.map(([k, v]) => k === 'profiles' && Array.isArray(v) ? [k, v.map((p: any) => p && typeof p === 'object' ? { ...p, pinVault: cur.vault, ...(cur.vault?.recHash ? { recHash: cur.vault.recHash } : {}) } : p)] : [k, v]);
+    const out = cleanIn(out0);
+    if (localClock) out.kv = [...out.kv.filter(([k]) => k !== 'clock'), ['clock', localClock]];
+    const d = await db(); const tx = d.transaction([...STORES], 'readwrite');
+    for (const s of STORES) { const st = tx.objectStore(s); await st.clear();
+      if (s === 'kv') for (const [k, v] of out.kv) await st.put(v, k);
+      else if (s === 'answers') for (const [, v] of out.answers) await st.add(v);
+      else for (const v of (s === 'wrong' ? out.wrong : out.bank)) await st.put(v); }
+    await tx.done; await setKV('snapshot:last', snapshot);
+    return { snapshot, summary };
+  } catch (e) { setRestoring(false); throw e; }
 }

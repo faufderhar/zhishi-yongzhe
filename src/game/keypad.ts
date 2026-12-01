@@ -8,8 +8,14 @@ export const minusOk = (v: string) => v === '' || v.endsWith('/') || v.endsWith(
    规则 1 不变：结果里的「-」仍然只在一个数的开头。有 ×10ⁿ（e）时切换的是指数（最后输入的那个数）；分数切换整个分数的正负（放在最前面） */
 export function toggleMinus(v: string): string {
   if (minusOk(v)) return v + '-';
-  const i = v.lastIndexOf('e'); const st = i >= 0 ? i + 1 : 0; const seg = v.slice(st);
-  return v.slice(0, st) + (seg.startsWith('-') ? seg.slice(1) : '-' + seg);
+  const i = v.lastIndexOf('e');
+  if (i >= 0) {
+    const st = i + 1; const seg = v.slice(st);
+    return v.slice(0, st) + (seg.startsWith('-') ? seg.slice(1) : '-' + seg);
+  }
+  const si = v.indexOf('/');
+  if (si >= 0 && v.slice(si + 1).startsWith('-')) return v.slice(0, si + 1) + v.slice(si + 2);
+  return v.startsWith('-') ? v.slice(1) : '-' + v;
 }
 export const addNumKey = (v: string, k: string) => (k === '-' ? toggleMinus(v) : v + k);
 export type KeyFn = (v: string) => string;
@@ -32,7 +38,8 @@ export function physKey(e: { key: string; code?: string }, letters: boolean): st
   const k = e.key, c = e.code ?? '';
   if (letters) return k;
   if (['－', '−', '–', '—', 'Subtract'].includes(k) || ((k === 'Process' || k === 'Unidentified') && (c === 'Minus' || c === 'NumpadSubtract'))) return '-';
-  if (k === 'Process' || k === 'Unidentified') { const m = c.match(/^(?:Digit|Numpad)(\d)$/); if (m) return m[1]; if (c === 'Slash' || c === 'NumpadDivide') return '/'; if (c === 'Period' || c === 'NumpadDecimal') return '.'; }
+  if (k === 'Process' || k === 'Unidentified') { const m = c.match(/^(?:Digit|Numpad)(\d)$/); if (m) return m[1]; if (c === 'Slash' || c === 'NumpadDivide') return '/'; if (c === 'Period' || c === 'NumpadDecimal') return '.'; if (c === 'KeyE') return 'e'; }
+  if (k === 'E') return 'e';
   if (k === '／') return '/'; if (k === '。' || k === '．') return '.';
   if (/^[０-９]$/.test(k)) return String.fromCharCode(k.charCodeAt(0) - 0xFF10 + 48);
   return k;

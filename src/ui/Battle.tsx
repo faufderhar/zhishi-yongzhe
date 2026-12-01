@@ -37,7 +37,8 @@ import { Director } from '../fx/director';
 import { loadCharAnims, loadMonsterAnims, SheetPlayer, SUBJECT_FX } from '../fx/sheets';
 import type { MonSkin } from '../game/monsterSkin';
 import { appReduceMotion, setAppReduceMotion, sleep } from '../fx/motion';
-import { setBattlePaused } from '../runtimeFlags';
+import { setBattlePaused, rotateLock, isInactive } from '../runtimeFlags';
+import { onTabActive } from '../tabGuard';
 
 /** r15.4 安卓平板（华为 MatePad 横屏 + 浏览器栏 / 字体放大）：小班题目气泡变高时战斗区被挤矮，
  *  固定高度的伙伴 / 怪物会往上伸进题目气泡。按战斗区实际高度把立绘（静态图或序列帧）等比缩小，底边对齐不动。 */
@@ -105,7 +106,9 @@ export function useDirector(gentle: boolean, c: Character, scale: number, hs = f
       });
     }
     const onR = () => dir.current?.resize(); window.addEventListener('resize', onR);
-    return () => { alive.current = false; window.removeEventListener('resize', onR); dir.current?.sheets?.player.stop(); dir.current?.sheets?.player.box.remove(); dir.current?.monSheets?.player.stop(); dir.current?.monSheets?.player.box.remove(); dir.current?.destroy(); dir.current = null; };
+    const ro = typeof ResizeObserver !== 'undefined' && stage.current ? new ResizeObserver(onR) : null;
+    if (ro && stage.current) ro.observe(stage.current);
+    return () => { alive.current = false; ro?.disconnect(); window.removeEventListener('resize', onR); hero.current?.querySelector('.breathe')?.classList.remove('has-sheet'); monster.current?.querySelector('.breathe')?.classList.remove('has-sheet'); dir.current?.sheets?.player.stop(); dir.current?.sheets?.player.box.remove(); dir.current?.monSheets?.player.stop(); dir.current?.monSheets?.player.box.remove(); dir.current?.destroy(); dir.current = null; };
   }, [gentle, c.id, mon?.skin?.id, mon?.soft]);
   return { stage, shake, hero, monster, flash, canvas, dir, alive, monState };
 }
@@ -170,8 +173,9 @@ export function usePauseOnHide(setPaused: (b: boolean) => void, paused?: boolean
   useEffect(() => {
     const f = () => { if (document.visibilityState === 'hidden') setPaused(true); };
     const b = () => setPaused(true);   // r9：安卓返回键 / 返回手势 = 打开暂停
+    const u = onTabActive(active => { if (!active) setPaused(true); });
     document.addEventListener('visibilitychange', f); window.addEventListener('zy-back-pause', b);
-    return () => { document.removeEventListener('visibilitychange', f); window.removeEventListener('zy-back-pause', b); };
+    return () => { document.removeEventListener('visibilitychange', f); window.removeEventListener('zy-back-pause', b); u(); };
   }, [setPaused]);
 }
 
@@ -268,8 +272,12 @@ export function KinderBattle({ unit, cfg, c, kind, questions, onAnswer, onEnd, o
   const [wig, setWig0] = useState<string | null>(null);
   // r13 小萌新：连续点错同一张卡也要重新摇；上一次的「1 秒后清掉」不能把这一次的摇晃提前切断
   const wigT = useRef(0);
+  const kTimers = useRef<number[]>([]);
+  const kLater = (fn: () => void, ms: number) => { const id = window.setTimeout(() => { kTimers.current = kTimers.current.filter(x => x !== id); fn(); }, ms); kTimers.current.push(id); return id; };
+  useEffect(() => () => { clearTimeout(wigT.current); for (const id of kTimers.current) clearTimeout(id); kTimers.current = []; }, []);
   const setWig = (k: string | null) => { clearTimeout(wigT.current); if (k === null) { setWig0(null); return; } setWig0(null); requestAnimationFrame(() => setWig0(k)); wigT.current = window.setTimeout(() => setWig0(null), 1000); };   // r9：点错的卡片轻摇（≤2 Hz，0.5 s）+ 伙伴摇头
   const [paused, setPaused] = useState(false);
+  const pausedRef = useRef(paused); pausedRef.current = paused;
   usePauseOnHide(setPaused, paused);
   const lock = useRef(false);
   const D = useDirector(true, c, 0.95, false, gskin0 && !useQ ? { skin: gskin0, soft: true } : undefined);
@@ -299,30 +307,44 @@ export function KinderBattle({ unit, cfg, c, kind, questions, onAnswer, onEnd, o
   const [introDone, setIntroDone] = useState(!term); const [ended, setEnded] = useState(false); const [medal, setMedal] = useState(false);
   useEffect(() => { if (!term) return; let live = true; setSay(TERM_TEXT.intro[term]); speak(TERM_TEXT.intro[term], 'zh-CN', { keys: [TERM_KEYS.intro[term]] });
     void afterVoice(600, 9000).then(() => { if (!live) return; setSay(x => x === TERM_TEXT.intro[term] ? null : x); setIntroDone(true); }); return () => { live = false; }; }, [term]);
-  const talk = (t: string, ms = 1600, o?: { keys?: string[]; alt?: string[] }) => { setSay(t); speak(t, 'zh-CN', o); window.setTimeout(() => setSay(x => x === t ? null : x), ms); };
+  const talk = (t: string, ms = 1600, o?: { keys?: string[]; alt?: string[] }) => { setSay(t); speak(t, 'zh-CN', o); kLater(() => setSay(x => x === t ? null : x), ms); };
   const ksRef = useRef(ks); ksRef.current = ks;
   const wrong = useRef<string[]>([]);
   const down = useRef<string | null>(null);
+  const forced = useRef(false);
+  const waitActiveMs = async (ms: number) => {
+    let left = ms; let last = performance.now();
+    while (left > 0 && D.alive.current && !forced.current) {
+      await sleep(Math.min(80, Math.max(16, left)));
+      const now = performance.now(); const dt = now - last; last = now;
+      if (!pausedRef.current) left -= dt;
+    }
+  };
+  const waitWhilePaused = async () => { while (pausedRef.current && D.alive.current && !forced.current) await sleep(80); };
   // r12 小萌新：暂停超时不再丢弃——已经答对过就按已答结算（全答完 = 胜利），一题没答才直接回地图
   /* r17 策划：期末关时间到 / 暂停超时 = 不算完成、不给奖章（爱心已经一颗颗记下了）：「大乌云要睡觉啦，下次再来玩～」→ 回地图；爱心都亮了才算完成 */
   const [sleepy, setSleepy] = useState(false);
-  const termSleep = async () => { if (!term) return; lock.current = true; setBusy(true); setPaused(false); setSleepy(true); setSay(null);
+  const sleepyRef = useRef(false);
+  const endedRef = useRef(false);
+  const termSleep = async () => { if (!term || sleepyRef.current || endedRef.current) return; sleepyRef.current = true; endedRef.current = true; forced.current = true; lock.current = true; setBusy(true); setPaused(false); setSleepy(true); setSay(null);
     speak(TERM_TEXT.sleep[term], 'zh-CN', { keys: [TERM_KEYS.sleep[term]] });   // r17.1 已录音（p:k_term*_sleep @1.1）；没下载到时 speak() 退回 TTS，字幕照旧
     await sleep(400); await afterVoice(2500, 8000); if (D.alive.current) onQuit(); };
-  const termDone = (k: typeof ks) => onEnd({ win: true, term, correct: k.first, total: Math.max(1, k.first + k.retry + k.demo), revived: false, wrongKeys: wrong.current, kinder: { first: k.first, retry: k.retry, demo: k.demo }, kMon });
+  const termDone = (k: typeof ks) => { if (endedRef.current) return; endedRef.current = true; forced.current = true; onEnd({ win: true, term, correct: k.first, total: Math.max(1, k.first + k.retry + k.demo), revived: false, wrongKeys: wrong.current, kinder: { first: k.first, retry: k.retry, demo: k.demo }, kMon }); };
   const kQuit = () => { const k = ksRef.current; if (term) { if (k.done) termDone(k); else void termSleep(); return; }   // r17：期末关不失败——没点完爱心 = 睡觉去，下次接着点
+    if (endedRef.current || forced.current) return; endedRef.current = true; forced.current = true;
     if (k.done) { onEnd({ win: true, correct: k.first, total: Math.max(1, k.first + k.retry + k.demo), revived: false, wrongKeys: wrong.current, kinder: { first: k.first, retry: k.retry, demo: k.demo }, kMon }); return; }
     if (!(k.first + k.retry + k.demo)) { onQuit(); return; } onEnd({ win: false, quit: true, correct: k.first, total: k.first + k.retry + k.demo, revived: false, wrongKeys: wrong.current, kinder: { first: k.first, retry: k.retry, demo: k.demo }, kMon }); };
   useWakeLock(); usePauseTimeout(paused, kQuit);
-  const forced = useRef(false);
-  useForceEnd(async () => { if (forced.current) return; forced.current = true; lock.current = true; setBusy(true); await afterVoice(0, K_WAIT.endMax); if (!D.alive.current) return; const k = ksRef.current; if (term) { if (k.done) termDone(k); else await termSleep(); return; } onEnd({ win: false, timeUp: true, correct: k.first, total: Math.max(1, k.first + k.retry + k.demo), revived: false, wrongKeys: wrong.current, kinder: { first: k.first, retry: k.retry, demo: k.demo }, kMon }); });
+  useForceEnd(async () => { if (forced.current || endedRef.current) return; forced.current = true; lock.current = true; setBusy(true); await afterVoice(0, K_WAIT.endMax); if (!D.alive.current) return; const k = ksRef.current; if (term) { if (k.done) termDone(k); else await termSleep(); return; }
+    if (endedRef.current) return; endedRef.current = true;
+    onEnd({ win: k.done, ...(k.done ? {} : { timeUp: true }), correct: k.first, total: Math.max(1, k.first + k.retry + k.demo), revived: false, wrongKeys: wrong.current, kinder: { first: k.first, retry: k.retry, demo: k.demo }, kMon }); });
   const q = questions[idx];
   const choices = useMemo(() => q ? kinderChoices(q) : [], [q]);
   useEffect(() => { if (q && cfg.autoTTS && introDone) speakStem(q, choices); }, [q, cfg.autoTTS, introDone]);
   if (!q) return null;
   const T = DESIGN.kinder;
   const answer = (ch: Option) => {
-    if (paused || ksRef.current.removed.includes(ch.key)) return;
+    if (paused || forced.current || ksRef.current.removed.includes(ch.key)) return;
     if (lock.current || !introDone) { setNudge(n => n + 1); return; }   // r17 D：期末关开场白读完前不答题。r10：锁定时点了也有反馈（提示框轻跳一下）
     lock.current = true; setBusy(true);
     const cur = ksRef.current;
@@ -333,8 +355,8 @@ export function KinderBattle({ unit, cfg, c, kind, questions, onAnswer, onEnd, o
     if (ok) answerFeedback(true); else softBump();
     if (r === 'retry') {
       setKs(ns); setTilt(true); setWig(ch.key); if (term) talk(TERM_TEXT.retry, T.retryUnlockMs, { keys: [TERM_KEYS.retry] }); else { D.dir.current?.kinderRetry(); talk(gentle ? '再试试～' : '嗯～再想想', T.retryUnlockMs); }
-      if (gentle) { setMonFace('😜'); setTimeout(() => setMonFace(null), 1100); }
-      setTimeout(() => { setTilt(false); lock.current = false; setBusy(false); }, T.retryUnlockMs);
+      if (gentle) { setMonFace('😜'); kLater(() => setMonFace(null), 1100); }
+      void (async () => { await waitActiveMs(T.retryUnlockMs); if (!D.alive.current) return; setTilt(false); if (!forced.current) { lock.current = false; setBusy(false); } })();
       return;
     }
     if (term) onTermLit?.(term, ns.lit);   // r17：点亮一颗就记一颗（时间到 / 暂停超时 / 刷新都不丢）
@@ -346,7 +368,7 @@ export function KinderBattle({ unit, cfg, c, kind, questions, onAnswer, onEnd, o
       const right = choices.find(x => q.answer.includes(x.key));
       spoken = `我来帮你看看！是${right?.text || '这个'}哦！`; if (right) spokenKeys = { keys: ['p:demo_pre', optVoiceKey(q, right), 'p:demo_post'] };
       talk(spoken, T.demoMs, right ? { keys: ['p:demo_pre', optVoiceKey(q, right), 'p:demo_post'], alt: ['p:demo_this'] } : undefined);   // r15.4 录音：前半句 + 这个选项的录音 + 「哦！」；选项没录音（符号）就说「是这个哦」   // r9/r10：自己演示
-      if (gentle) { setMonFace('😜'); setTimeout(() => setMonFace(null), 1100); }
+      if (gentle) { setMonFace('😜'); kLater(() => setMonFace(null), 1100); }
     } else if (term) {   // r17 D：期末关答对 = 点亮一颗爱心（不放技能、不闪白）
       setFx('ok'); spoken = TERM_TEXT.heart; spokenKeys = { keys: [TERM_KEYS.heart] }; speak(spoken, 'zh-CN', spokenKeys);
     } else {
@@ -354,7 +376,7 @@ export function KinderBattle({ unit, cfg, c, kind, questions, onAnswer, onEnd, o
       // 小班技能：35% 触发，连续 3 次没触发第 4 次必触发；纯演出，替换本题「星星攻击」，≤1.0 s（整体仍 1.2 s 内进下一题）
       const [nr, k] = rollSkill(skRoll.current, { seg: 'K', major: c.major, side: 'P', correct: true, rng: Math.random }); skRoll.current = nr;
       const k2 = k ?? (gentle ? (() => { const ks2 = skillsFor('K', c.major); return ks2[Math.floor(Math.random() * ks2.length)]; })() : null);   // 温和战斗：每次答对都放一个可爱技能
-      if (gentle) { setMonFace('😆'); setTimeout(() => setMonFace(null), 1100); }
+      if (gentle) { setMonFace('😆'); kLater(() => setMonFace(null), 1100); }
       const skillLine = k2 ? `${k2.char}的${k2.name}！` : '';   // r10：技能名也朗读
       // r16.3 方案 A：普通题 = 表扬 + 技能名；最后一题 = （技能名 +）「变成好朋友」，不先读表扬；「开心值…」挪到结算页读一次
       spoken = kCorrectLine({ last, praise, skillLine, friendLine });
@@ -363,42 +385,44 @@ export function KinderBattle({ unit, cfg, c, kind, questions, onAnswer, onEnd, o
       if (k2) setBusyLow(true);   // 技能横幅在顶上：「在说话」提示排在横幅下面，横幅收起后也不挪位置
     }
     setKs({ ...ns, removed: r === 'demo' ? choices.filter(x => !q.answer.includes(x.key)).map(x => x.key) : cur.removed });
-    setTimeout(() => setJustLit(ns.lit - 1), r === 'demo' ? 1800 : 600);
+    kLater(() => setJustLit(ns.lit - 1), r === 'demo' ? 1800 : 600);
     /* r15.4.4：从答对时刻起算最长等待（含 correctMs 动画）。r16.3：上限 = max(3.5 / 4 s, 这句话时长 + margin) */
     const waitFrom = performance.now(); const animMs = r === 'demo' ? T.demoMs : T.correctMs;
     const capOf = (base: number, text: string, o: { keys?: string[] } = {}) => speechMs(text, 'zh-CN', o).then(ms => kWaitCap(base, ms), () => base);
     const capP = capOf(last && r !== 'demo' ? K_WAIT.endCap : K_WAIT.nextCap, spoken, spokenKeys).then(c => !last && r !== 'demo' ? Math.min(K_WAIT.nextMax, c) : c);   // r17.4：系统朗读估时含 1.5 s 余量，放技能时上限曾到 5.5 s
-    setTimeout(async () => {
+    void (async () => {
+      await waitActiveMs(animMs);
+      if (!D.alive.current || forced.current) return;
       setTilt(false);
       let cap = await capP; let from = waitFrom;
       const left = () => Math.max(0, cap - (performance.now() - from));
       if (last && term) {   // r17 D：结局图 + 结尾语 → 奖章 + 庆祝乐句 + 奖章语 → 结算（结算页写结尾语和奖章，不写「打败 / 胜利」）
-        await afterVoice(0, left()); if (!D.alive.current || forced.current) return;
+        await afterVoice(0, left()); await waitWhilePaused(); if (!D.alive.current || forced.current) return;
         setEnded(true); setSay(TERM_TEXT.end[term]); speak(TERM_TEXT.end[term], 'zh-CN', { keys: [TERM_KEYS.end[term]] });
-        await sleep(400); await afterVoice(1200, 8000); if (!D.alive.current || forced.current) return;
+        await waitActiveMs(400); await afterVoice(1200, 8000); await waitWhilePaused(); if (!D.alive.current || forced.current) return;
         setMedal(true); setSay(TERM_TEXT.medal[term]); void playTermCelebrate(); speak(TERM_TEXT.medal[term], 'zh-CN', { keys: [TERM_KEYS.medal[term]] });
-        await sleep(600); await afterVoice(1800, 9000); if (!D.alive.current || forced.current) return;
+        await waitActiveMs(600); await afterVoice(1800, 9000); await waitWhilePaused(); if (!D.alive.current || forced.current || endedRef.current) return;
+        endedRef.current = true; forced.current = true;
         onEnd({ win: true, term, correct: ns.first, total: idx + 1, revived: false, wrongKeys: wrong.current, kinder: { first: ns.first, retry: ns.retry, demo: ns.demo }, kMon }); return;
       }
       if (last) {
         if (r === 'demo') {   // 演示学会的最后一题：演示那句读完，再说「变成好朋友」
-          await afterVoice(0, left()); if (!D.alive.current || forced.current) return;
+          await afterVoice(0, left()); await waitWhilePaused(); if (!D.alive.current || forced.current) return;
           from = performance.now(); cap = await capOf(K_WAIT.endCap, friendLine);
           if (gentle) setSay(friendLine); speak(friendLine);
         }
-        /* r17.3 小萌新 r17.1：最后一题答对 → 结算页 ≈ 3 s（以前要等「（技能名）+ 变成好朋友，挥挥手回家啦」整句读完，4.4–7.4 s）。
-           演出（挥手 → 回家 / 走近 + 彩带）排进 K_WAIT.finMs；到点就进结算页，这句没读完就接着读（不取消），
-           结算页的自动朗读用 afterVoiceThen 排在它后面，不会两句同时响。演示学会的最后一题从「变成好朋友」那句开始算。 */
         const finAt = (r === 'demo' ? from : waitFrom) + K_WAIT.finMs; const finLeft = () => Math.max(0, finAt - performance.now());
-        if (gentle) { setMonFace('👋'); await sleep(Math.min(250, finLeft())); setHome(true); await sleep(finLeft()); }
-        else { await Promise.race([D.dir.current?.kinderFinale(), sleep(finLeft())]); await sleep(finLeft()); }   // r12：演出有上限，后台/卡住也照样结算
-        if (!D.alive.current || forced.current) return;
+        if (gentle) { setMonFace('👋'); await waitActiveMs(Math.min(250, finLeft())); setHome(true); await waitActiveMs(finLeft()); }
+        else { await Promise.race([D.dir.current?.kinderFinale(), sleep(finLeft())]); await waitActiveMs(finLeft()); }   // r12：演出有上限，后台/卡住也照样结算
+        await waitWhilePaused(); if (!D.alive.current || forced.current || endedRef.current) return;
+        endedRef.current = true; forced.current = true;
         onEnd({ win: true, correct: ns.first, total: idx + 1, revived: false, wrongKeys: wrong.current, kinder: { first: ns.first, retry: ns.retry, demo: ns.demo }, kMon }); return;
       }
       await afterVoice(0, left());   // 表扬（放技能时只读技能名）读完再出下一题（✓ 一直亮到这里）
+      await waitWhilePaused();
       if (!D.alive.current || forced.current) return;
       setFx(''); setBusyLow(false); setKs(ns); setIdx(i => i + 1); setJustLit(-1); lock.current = false; setBusy(false);
-    }, animMs);
+    })();
   };
   return (
     <div className="kbattle" data-term-end={term && ended ? '1' : undefined}>   {/* 用 data-：kbattle 的 class 会被 fit() 加 ktight，React 改 className 会把它冲掉 */}
@@ -424,8 +448,8 @@ export function KinderBattle({ unit, cfg, c, kind, questions, onAnswer, onEnd, o
               : <div className={`kterm2 ${ended ? 'end' : ''}`}><img className="kmon kterm2-intro" src={termUrl(TERM_IMG.intro2)} alt={monName} data-testid="kmon" data-mon="term2" draggable={false} /><img className="kterm2-end" src={termUrl(TERM_IMG.end2)} alt="" aria-hidden draggable={false} /></div>}
             <img className="kmon white-flash" ref={D.flash} src={termUrl(TERM_IMG.heartEmpty)} alt="" aria-hidden draggable={false} /></div> :
           <div className={`unit-wrap kmon-wrap ${gentle ? 'gentle hop-in' : ''} ${home ? 'go-home' : ''}`} ref={D.monster} data-testid={gentle ? 'gentle-mon' : undefined}><div className={`breathe slow ${tilt ? 'ktilt' : ''} ${D.monState === 'ok' ? 'has-sheet' : ''}`} data-kboss={kind === 'boss' ? (km.crown ? 'fallback' : 'art') : undefined} style={km.scale !== 1 ? { scale: String(km.scale), transformOrigin: '50% 100%' } : undefined}>{kind === 'boss' && km.crown && <svg className="boss-crown in-mon" data-testid="boss-crown" viewBox="0 0 64 40" aria-hidden="true"><path d="M4 36 L8 10 L22 24 L32 4 L42 24 L56 10 L60 36 Z" fill="#ffd23f" stroke="#b8860b" strokeWidth="3" strokeLinejoin="round" /><circle cx="32" cy="26" r="4" fill="#e63946" /><circle cx="16" cy="29" r="3" fill="#4cc9f0" /><circle cx="48" cy="29" r="3" fill="#4cc9f0" /></svg>}
-            {useQ ? <img className="kmon qban" src={qbanUrl(qid, qbanState({ tilt, face: monFace, ok: fx === 'ok', home }))} alt={monName} data-testid="kmon" data-mon={gskin?.id ?? 'cloud'} data-qban={qbanState({ tilt, face: monFace, ok: fx === 'ok', home })} draggable={false} onError={() => setQFail(true)} />
-              : <img className={`kmon ${ks.lit >= 2 || gentle ? 'smile' : ''} ${gskin ? 'under-sheet' : ''}`} src={MONSTER_IMG.kinder} alt={monName} data-testid="kmon" data-mon={gskin?.id ?? 'cloud'} draggable={false} />}
+            {useQ ? <img className={`kmon qban ${fx === 'ok' ? 'kmon-happy' : ''}`} src={qbanUrl(qid, qbanState({ tilt, face: monFace, ok: fx === 'ok', home }))} alt={monName} data-testid="kmon" data-mon={gskin?.id ?? 'cloud'} data-qban={qbanState({ tilt, face: monFace, ok: fx === 'ok', home })} draggable={false} onError={() => setQFail(true)} />
+              : <img className={`kmon ${ks.lit >= 2 || gentle ? 'smile' : ''} ${fx === 'ok' ? 'kmon-happy' : ''} ${gskin ? 'under-sheet' : ''}`} src={MONSTER_IMG.kinder} alt={monName} data-testid="kmon" data-mon={gskin?.id ?? 'cloud'} draggable={false} />}
             <img className={`kmon white-flash ${gskin && !useQ ? 'under-sheet' : ''}`} ref={D.flash} src={useQ ? qbanUrl(qid, 'default') : MONSTER_IMG.kinder} alt="" aria-hidden draggable={false} /></div>
             {monFace && !useQ && <div className="mon-face" data-testid="mon-face">{monFace}</div>}</div>}
         </div>
@@ -439,23 +463,27 @@ export function KinderBattle({ unit, cfg, c, kind, questions, onAnswer, onEnd, o
         {busy && !say && <div key={nudge} className={`kbusy ${busyLow ? 'low' : ''} ${nudge ? 'nudge' : ''}`} data-testid="kbusy">🐶 {c.name}在说话，等一下下哦</div>}
       </div>
       <div className={`kopts ${busy || !introDone ? 'kwait' : ''}`} data-testid="kopts">
-        {choices.map((ch, _i, all) => { const fit = all.map(x => gridOf(emojiOnlyN(x.text))).reduce((a, g) => [Math.max(a[0], g[0]), Math.max(a[1], g[1])], [1, 1]);
-          const sides = sideGroups(q), side = sides ? (ch.text.trim() === '左边' ? sides.left : sides.right) : null;
-          const gone = ks.removed.includes(ch.key), right = q.answer.includes(ch.key);
-          return (
-            <button key={ch.key} style={{ background: KCOLORS[choices.indexOf(ch) % 3] }} aria-pressed={fx === 'ok' && right} disabled={gone}
-              className={`kopt ${gone ? 'dim' : ''} ${wig === ch.key ? 'kwiggle' : ''} ${fx === 'demo' && right ? 'reveal soft-pulse' : ''} ${fx === 'ok' && right ? 'okmark' : ''}`}
-              data-testid={'opt-' + ch.key} data-correct={TEST_DOM ? (right ? '1' : '0') : undefined}
-              onPointerDown={() => { if (lock.current || paused) { down.current = null; setNudge(n => n + 1); return; } down.current = ch.key; }}   /* r11：锁定期间按下的也作废（以前锁内按下、锁后松开会算第二次答错） */
-              onPointerUp={() => { if (down.current === ch.key) answer(ch); down.current = null; }}
-              onPointerCancel={() => { down.current = null; }}
-              onClick={e => { if (e.detail === 0) answer(ch); /* 键盘/读屏 */ }}>
-              {side && sides ? <KSideFace items={side} label={ch.text.trim()} fit={sideFit(Math.max(sides.left.length, sides.right.length))} /> : <QImage image={ch.image} cls="kopt-img" fallback={<KOptFace text={ch.text} fit={fit} />} />}
-            </button>
-          );
-        })}
+        {(() => {
+          const kFit = choices.map(x => gridOf(emojiOnlyN(x.text))).reduce((a, g) => [Math.max(a[0], g[0]), Math.max(a[1], g[1])], [1, 1]);
+          const kSides = sideGroups(q);
+          return choices.map((ch, idx) => {
+            const side = kSides ? (ch.text.trim() === '左边' ? kSides.left : kSides.right) : null;
+            const gone = ks.removed.includes(ch.key), right = q.answer.includes(ch.key);
+            return (
+              <button key={ch.key} style={{ background: KCOLORS[idx % 3] }} aria-pressed={fx === 'ok' && right} disabled={gone}
+                className={`kopt ${gone ? 'dim' : ''} ${wig === ch.key ? 'kwiggle' : ''} ${fx === 'demo' && right ? 'reveal soft-pulse' : ''} ${fx === 'ok' && right ? 'okmark' : ''}`}
+                data-testid={'opt-' + ch.key} data-correct={TEST_DOM ? (right ? '1' : '0') : undefined}
+                onPointerDown={() => { if (lock.current || paused || !introDone) { down.current = null; setNudge(n => n + 1); return; } down.current = ch.key; }}   /* r11：锁定期间按下的也作废（以前锁内按下、锁后松开会算第二次答错） */
+                onPointerUp={() => { if (down.current === ch.key) answer(ch); down.current = null; }}
+                onPointerCancel={() => { down.current = null; }}
+                onClick={e => { if (e.detail === 0) answer(ch); /* 键盘/读屏 */ }}>
+                {side && kSides ? <KSideFace items={side} label={ch.text.trim()} fit={sideFit(Math.max(kSides.left.length, kSides.right.length))} /> : <QImage image={ch.image} cls="kopt-img" fallback={<KOptFace text={ch.text} fit={kFit} />} />}
+              </button>
+            );
+          });
+        })()}
       </div>
-      {paused && <PauseOverlay onResume={() => setPaused(false)} onQuit={onQuit} />}
+      {paused && <PauseOverlay onResume={() => setPaused(false)} onQuit={kQuit} />}
     </div>
   );
 }
@@ -484,17 +512,19 @@ function KSideFace({ items, label, fit }: { items: string[]; label: string; fit:
     <span className="kside-label">{label}</span></span>;
 }
 /** 长按按钮（小班暂停防误触，X-10）：按住时圆环进度 */
-export function HoldButton({ ms, onDone, children, className, label, testid }: { ms: number; onDone: () => void; children: ReactNode; className?: string; label: string; testid?: string }) {
-  const [p, setP] = useState(0); const t = useRef<number>(0); const st = useRef(0);
-  const stop = () => { cancelAnimationFrame(t.current); setP(0); };
+export function HoldButton({ ms, onDone, children, className, label, testid, shortHint = '按住不放就能暂停' }: { ms: number; onDone: () => void; children: ReactNode; className?: string; label: string; testid?: string; shortHint?: string }) {
+  const [p, setP] = useState(0); const t = useRef<number>(0); const st = useRef(0); const ptrId = useRef<number | null>(null);
+  const stop = () => { cancelAnimationFrame(t.current); t.current = 0; setP(0); };
   const done = useRef(false);
-  // r9：短按不暂停，但显示圆环并朗读「按住不放就能暂停」
-  const release = () => { const held = st.current ? performance.now() - st.current : 0; const was = done.current; stop(); st.current = 0; if (!was && held > 0 && held < ms) { speak('按住不放就能暂停'); setHint(true); setTimeout(() => setHint(false), 1800); } };
-  const [hint, setHint] = useState(false);
-  const tick = () => { const v = Math.min(1, (performance.now() - st.current) / ms); setP(v); if (v >= 1) { done.current = true; stop(); onDone(); } else t.current = requestAnimationFrame(tick); };
+  const [hint, setHint] = useState(false); const hintT = useRef(0);
+  useEffect(() => () => { cancelAnimationFrame(t.current); clearTimeout(hintT.current); }, []);
+  // r9：短按不暂停，但显示圆环并朗读提示
+  const release = (e: React.PointerEvent) => { if (ptrId.current !== null && e.pointerId !== ptrId.current) return; ptrId.current = null; const held = st.current ? performance.now() - st.current : 0; const was = done.current; stop(); st.current = 0; if (!was && held > 0 && held < ms) { speak(shortHint); setHint(true); clearTimeout(hintT.current); hintT.current = window.setTimeout(() => setHint(false), 1800); } };
+  const abort = (e: React.PointerEvent) => { if (ptrId.current !== null && e.pointerId !== ptrId.current) return; ptrId.current = null; stop(); st.current = 0; };
+  const tick = () => { const v = Math.min(1, (performance.now() - st.current) / ms); setP(v); if (v >= 1) { done.current = true; ptrId.current = null; stop(); onDone(); } else t.current = requestAnimationFrame(tick); };
   return <button className={`${className ?? ''} hold`} aria-label={label} data-testid={testid} style={{ ['--p' as string]: p }}
-    onPointerDown={() => { done.current = false; st.current = performance.now(); t.current = requestAnimationFrame(tick); }} onPointerUp={release} onPointerLeave={() => { stop(); st.current = 0; }} onPointerCancel={() => { stop(); st.current = 0; }}
-    onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') onDone(); }}><span className="hold-ring" aria-hidden />{children}{hint && <span className="hold-hint" data-testid="hold-hint">按住不放就能暂停</span>}</button>;
+    onPointerDown={e => { if (ptrId.current !== null) return; ptrId.current = e.pointerId; done.current = false; st.current = performance.now(); t.current = requestAnimationFrame(tick); }} onPointerUp={release} onPointerLeave={abort} onPointerCancel={abort}
+    onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') onDone(); }}><span className="hold-ring" aria-hidden />{children}{hint && <span className="hold-hint" data-testid="hold-hint">{shortHint}</span>}</button>;
 }
 
 /** 角色图：WebP 优先，PNG 兜底（旧 Safari） */
@@ -520,7 +550,7 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
   const [fb, setFb] = useState<{ ok: boolean; text: string; dealt?: number; taken?: number }>();
   const [canNext, setCanNext] = useState(true);
   // r9：暂停 5 分钟自动退出时也按「已答的题」结算，不再静默丢进度
-  const quitNow = () => { const st = stats.current; if (!st.total) { onQuit(); return; } onEnd({ win: false, quit: true, correct: st.correct, half: st.half, total: st.total, revived: bsRef.current.revived, wrongKeys: st.wrong }); };
+  const quitNow = () => { if (endingRef.current) return; endingRef.current = true; const st = stats.current; if (!st.total) { onQuit(); return; } onEnd({ win: false, quit: true, correct: st.correct, half: st.half, total: st.total, revived: bsRef.current.revived, wrongKeys: st.wrong }); };
   const [paused, setPaused] = useState(false);
   const [intentPop, setIntentPop] = useState(false);   // 报告 #7：点意图看说明
   usePauseOnHide(setPaused, paused);
@@ -530,14 +560,18 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
   const [flagged, setFlagged] = useState(false);
   const stats = useRef({ correct: 0, half: 0, total: 0, wrong: [] as string[] });
   const bsRef = useRef(bs); bsRef.current = bs;
+  const busySubmitRef = useRef(false);
+  const actingRef = useRef(false);
+  const endingRef = useRef(false);
+  const canNextT = useRef(0);
+  useEffect(() => () => { clearTimeout(canNextT.current); }, []);
   useWakeLock(); usePauseTimeout(paused, quitNow);
-  useForceEnd(() => { const st = stats.current; onEnd({ win: false, timeUp: true, correct: st.correct, half: st.half, total: st.total, revived: bsRef.current.revived, wrongKeys: st.wrong }); });
+  useForceEnd(() => { if (endingRef.current) return; endingRef.current = true; const st = stats.current; const won = bsRef.current.over === 'win'; onEnd({ win: won, timeUp: !won, correct: st.correct, half: st.half, total: st.total, revived: bsRef.current.revived, wrongKeys: st.wrong }); });
   // 复活挑战（GDD §4.4）：答对 2 道本关错题
   const [rv, setRv] = useState<{ list: Question[]; i: number; right: number } | null>(null);
   const q: Question | undefined = phase === 'revive-q' && rv ? rv.list[rv.i] : queue[idx];
   const limit = q ? timeLimitFor(q, cfg.band, { g1NoLimit }) : 0;
   const [timeLeft, setTimeLeft] = useState(limit);
-  const [ttsTick, setTtsTick] = useState(0);
   const [actKey, setActKey] = useState(0);
   const intent = intentOf(bs.turn);
   const D = useDirector(false, c, 0.75, mode === 'hs', { skin, soft: softFor(cfg.band) });
@@ -545,21 +579,47 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
   const [ending, setEnding] = useState(false);
   const falling = view.p <= 0 || view.m <= 0;   // 已被打到 0 血：直接倒地/defeat，不显示「战斗中…」（策划 r7）
 
-  useEffect(() => { setTimeLeft(limit); }, [q?.key, phase === 'question' || phase === 'revive-q']);
+  useEffect(() => { busySubmitRef.current = false; actingRef.current = false; }, [phase, rv?.i, idx]);
+  const qRemainRef = useRef(limit * 1000);
+  const qTimerKey = phase === 'question' ? `q:${q?.key ?? ''}:${idx}` : phase === 'revive-q' ? `r:${q?.key ?? ''}:${rv?.i ?? 0}` : '';
+  useEffect(() => { qRemainRef.current = limit * 1000; setTimeLeft(limit); }, [qTimerKey, limit]);
   useEffect(() => { if (q && cfg.autoTTS && (phase === 'question' || phase === 'revive-q')) { const t = ttsText(q); if (t) speak(t, q.subject === '英语' ? 'en' : 'zh-CN', { id: q.id, keys: [stemVoiceKey(q), ...(q.type === '选择' || q.type === '判断' ? choicesOf(q).map(ch => optVoiceKey(q, ch)) : [])] }); } }, [q?.key, phase]);
+  const submitRef = useRef(submit); submitRef.current = submit;
   useEffect(() => {
-    if ((phase !== 'question' && phase !== 'revive-q') || paused || !limit) return;
-    if (timeLeft <= 0) { submit(''); return; }
-    const t = setTimeout(() => { if (isSpeaking()) setTtsTick(x => x + 1); else setTimeLeft(x => x - 1); }, 1000); return () => clearTimeout(t);   // 朗读时不计时
-  }, [phase, timeLeft, paused, limit, ttsTick]);
+    if (!qTimerKey || paused || !limit) return;
+    let last = performance.now();
+    const t = window.setInterval(() => {
+      const now = performance.now(); const dt = Math.min(250, now - last); last = now;
+      if (isSpeaking() || isInactive()) return;
+      qRemainRef.current = Math.max(0, qRemainRef.current - dt);
+      const sec = Math.ceil(qRemainRef.current / 1000);
+      setTimeLeft(prev => prev === sec ? prev : sec);
+      if (qRemainRef.current <= 0) { clearInterval(t); submitRef.current(''); }
+    }, 100);
+    return () => clearInterval(t);
+  }, [qTimerKey, paused, limit]);
   // D6 已取消（待策划新方案）：保持原流程，答对后 AUTO_ATTACK_SECONDS 秒自动攻击
   const actTotal = AUTO_ATTACK_SECONDS * 1000;
   const actMs = useCountdown(phase === 'action' && actTotal > 0, paused, actTotal || 1, actKey, () => act('attack'));
   const actLeft = Math.ceil(actMs / 1000);
+  const nextRef = useRef(() => {});
+  useEffect(() => {
+    if (phase !== 'feedback' || !canNext || paused || intentPop) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || rotateLock()) return;
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (document.querySelector('.modal-back, [role="dialog"], [role="alertdialog"], .tab-inactive')) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+      e.preventDefault(); nextRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [phase, canNext, paused, intentPop]);
 
   if (!q) return null;
   const finish = async (s: BattleState, played = false) => {
-    if (ending) return; setEnding(true);
+    if (endingRef.current) return; endingRef.current = true; setEnding(true);
     const win = s.over === 'win' || (!s.over && outOfQuestions(s) === 'win') || (!cfg.canFail);
     setPhase('anim');
     // 胜负演出最多 0.8s（策划 r7），之后直接进结算或复活
@@ -568,28 +628,32 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
     onEnd({ win, correct: stats.current.correct, half: stats.current.half, total: stats.current.total, revived: s.revived, wrongKeys: stats.current.wrong });
   };
   /** 先播演出，命中瞬间扣血条，演完再进入反馈 */
-  async function play(ns: BattleState, show: () => Promise<void> | undefined) {
+  async function play(ns: BattleState, show: () => Promise<void> | undefined): Promise<boolean> {
     setPhase('anim');
     try { await Promise.race([show(), sleep(3000)]); } catch { /* 动画失败或卡住都不影响流程 */ }
-    if (!D.alive.current) return;
+    if (!D.alive.current || endingRef.current) return false;
     setView({ p: ns.playerHp, m: ns.monsterHp, c: ns.combo }); setBs(ns);
+    return true;
   }
 
   function submit(val: string) {
-    if (!q) return;
+    if (!q || busySubmitRef.current || endingRef.current || paused || rotateLock() || isInactive()) return;
+    if (val !== '' && document.querySelector('.modal-back, [role="dialog"], [role="alertdialog"], .tab-inactive')) return;
     if (phase === 'revive-q' && rv) {
+      busySubmitRef.current = true;
       const ok = val !== '' && judge(q, q.type === '多选' ? val.split('') : val) === 'full';
       answerFeedback(ok);
       const right = rv.right + (ok ? 1 : 0);
       setPicked(val);
       if (right >= 2) { const ns = revive(bs); D.dir.current?.recover(); setBs(ns); setView({ p: ns.playerHp, m: ns.monsterHp, c: ns.combo }); setRv(null); setFb(undefined); D.dir.current?.float(D.dir.current.r.hero, '复活！50% 血量', 'heal');   // 学霸报告 #7：复活后直接出新题
-        if (idx + 1 >= queue.length) { if (extraLeft.current.length) { const more = extraLeft.current.splice(0, 3); setQueue(qq => [...qq, ...noAdjacent(more, qq[qq.length - 1])]);   /* r15.1：续题也不和上一题同题干 */ } else { finish(ns); return; } }
+        if (idx + 1 >= queue.length) { if (extraLeft.current.length) { const more = extraLeft.current.splice(0, 3); setQueue(qq => [...qq, ...noAdjacent(more, qq[qq.length - 1])]);   /* r15.1：续题也不和上一题同题干 */ } else { void finish(ns); return; } }
         setIdx(i => i + 1); setPhase('question'); setInput(''); setMulti([]); setPicked(undefined); return; }
-      if (rv.i + 1 >= rv.list.length || (rv.list.length - rv.i - 1) < 2 - right) { setRv(null); finish(bs); return; }
+      if (rv.i + 1 >= rv.list.length || (rv.list.length - rv.i - 1) < 2 - right) { setRv(null); void finish(bs, true); return; }
       setRv({ ...rv, i: rv.i + 1, right }); setInput(''); setMulti([]); setTimeLeft(limit);
       return;
     }
     if (phase !== 'question') return;
+    busySubmitRef.current = true;
     const g = val === '' ? 'wrong' : judge(q, q.type === '多选' ? val.split('') : val);
     const ok = g !== 'wrong';
     setPicked(val); answerFeedback(ok); setFlagged(false);
@@ -600,7 +664,7 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
       const [ns, r] = resolveCorrect(bs, c, 'attack', q.subject, q.difficulty, 0.5);
       const qq = q;
       void play(ns, () => D.dir.current?.playerAttack({ subject: qq.subject, major: c.major, dealt: r.dealt, crit: false, dodge: false, onImpact: () => setView(v => ({ ...v, m: ns.monsterHp, c: ns.combo })) }))
-        .then(() => { if (ns.over === 'win') { void finish(ns); return; } setFb({ ok: true, text: '漏选了，半伤害', dealt: r.dealt, taken: 0 }); setPhase('feedback'); setCanNext(true); });
+        .then(alive => { if (!alive) return; if (ns.over === 'win') { void finish(ns); return; } setFb({ ok: true, text: '漏选了，半伤害', dealt: r.dealt, taken: 0 }); setPhase('feedback'); setCanNext(true); });
       return;
     }
     if (ok) {
@@ -609,26 +673,50 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
     }
     const [ns, r] = resolveWrong(bs, c);
     setCanNext(false);
-    void play(ns, () => D.dir.current?.monsterAttack(r.taken, () => setView(v => ({ ...v, p: ns.playerHp, c: ns.combo })))).then(() => {
+    void play(ns, () => D.dir.current?.monsterAttack(r.taken, () => setView(v => ({ ...v, p: ns.playerHp, c: ns.combo })))).then(alive => {
+      if (!alive) return;
       if (ns.over === 'lose') {   // 0 血：倒地 ≤0.8 s 后直接复活挑战或结算（策划 r7）
-        
-        void Promise.race([D.dir.current?.defeat(), sleep(600)]).then(() => { const wq = queue.filter(x => stats.current.wrong.includes(x.key));
-          if (cfg.canFail && !ns.revived && wq.length >= 2) setPhase('revive-ask'); else void finish(ns, true); });
+        void Promise.race([D.dir.current?.defeat(), sleep(600)]).then(() => {
+          if (!D.alive.current || endingRef.current) return;
+          const wq = queue.filter(x => stats.current.wrong.includes(x.key));
+          if (cfg.canFail && !ns.revived && wq.length >= 2) setPhase('revive-ask'); else void finish(ns, true);
+        });
         return;
       }
       setFb({ ok: false, text: val === '' ? '⏰ 超时了' : '答错了', taken: r.taken }); setPhase('feedback');
-      setTimeout(() => setCanNext(true), 1200);   // 解析至少停留一会儿
+      clearTimeout(canNextT.current); canNextT.current = window.setTimeout(() => setCanNext(true), 1200);   // 解析至少停留一会儿
     });   // 解析至少停留一会儿
   }
   function act(a: Action, auto = false) {
-    if (!q) return;
+    if (!q || actingRef.current || endingRef.current) return;
+    if (!auto && (paused || rotateLock() || isInactive() || document.querySelector('.modal-back, [role="dialog"], [role="alertdialog"], .tab-inactive'))) return;
+    actingRef.current = true;
     const [ns, r] = resolveCorrect(bs, c, a, q.subject, q.difficulty);
     const crit = a === 'attack' && ns.combo >= 3;   // 3 连击起的攻击算「暴击」演出（数值仍按 battle.ts）
     setCanNext(true);
-    // 小学 1–2 年级技能：纯演出，附加在自动出招上（≤1.0 s）
-    if (skSeg === 'P12') { const [nr, k] = rollSkill(skRoll.current, { seg: 'P12', major: c.major, side: 'P', correct: true, rng: Math.random }); skRoll.current = nr; if (k) void D.dir.current?.playSkill(k, { maxMs: 1000 }); }
-    void play(ns, lethalFast(ns.over === 'win', hit => D.dir.current?.playerAttack({ subject: q.subject, major: c.major, dealt: r.dealt, crit, dodge: a === 'dodge', healed: r.healed, taken: r.taken,
-      onImpact: () => { hit(); setView(v => ({ ...v, m: ns.monsterHp, c: ns.combo })); }, onCounter: () => setView(v => ({ ...v, p: ns.playerHp, c: ns.combo })) }))).then(() => setFb({ ok: true, text: (auto ? '✔ 正确！自动' : '') + (a === 'attack' ? (crit ? '💥 连击暴击！' : '⚔ 攻击！') : '🛡 闪避反击！'), dealt: r.dealt, taken: r.taken })).then(() => { if (ns.over === 'win') void finish(ns); else setPhase('feedback'); });
+    // 小学 1–2 年级技能：纯演出，与出招有序衔接（≤1.0 s）
+    let p12Skill: ReturnType<typeof rollSkill>[1] = null;
+    if (skSeg === 'P12') { const [nr, k] = rollSkill(skRoll.current, { seg: 'P12', major: c.major, side: 'P', correct: true, rng: Math.random }); skRoll.current = nr; p12Skill = k; }
+    const d = D.dir.current;
+    const run = p12Skill && d
+      ? (hit: () => void) => (async () => {
+          if (a === 'dodge') await d.dodge();
+          void d.heroSkillCast();
+          await d.playSkill(p12Skill!, { maxMs: 1000, onImpact: () => {
+            hit(); setView(v => ({ ...v, m: ns.monsterHp, c: ns.combo, p: ns.playerHp }));
+            d.float(d.r.monster, crit ? `暴击 ${r.dealt}` : `-${r.dealt}`, crit ? 'crit' : 'dmg');
+            void d.skillMonsterHit([r.dealt], { crit });
+            if (r.healed) d.healHero(r.healed);
+          } });
+          if (r.taken) await d.monsterAttack(r.taken, () => setView(v => ({ ...v, p: ns.playerHp, c: ns.combo })));
+        })()
+      : (hit: () => void) => d?.playerAttack({ subject: q.subject, major: c.major, dealt: r.dealt, crit, dodge: a === 'dodge', healed: r.healed, taken: r.taken,
+          onImpact: () => { hit(); setView(v => ({ ...v, m: ns.monsterHp, c: ns.combo })); }, onCounter: () => setView(v => ({ ...v, p: ns.playerHp, c: ns.combo })) });
+    void play(ns, lethalFast(ns.over === 'win', run)).then(alive => {
+      if (!alive) return;
+      setFb({ ok: true, text: (auto ? '✔ 正确！自动' : '') + (a === 'attack' ? (crit ? '💥 连击暴击！' : '⚔ 攻击！') : '🛡 闪避反击！'), dealt: r.dealt, taken: r.taken });
+      if (ns.over === 'win') void finish(ns); else setPhase('feedback');
+    });
   }
   function next() {
     const s = bs;
@@ -644,6 +732,7 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
     }
     setIdx(i => i + 1); setPhase('question'); setInput(''); setMulti([]); setPicked(undefined); setFb(undefined);
   }
+  nextRef.current = next;
   const isEn = q.subject === '英语';
   const fk = fillKind(q, cfg.band === 'H'); const letters = fk === 'letters';   // r16.1：键盘按答案选（game/inputKind.ts）
   const tts = ttsText(q);
@@ -670,9 +759,10 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
         <div className="stage" ref={D.stage}>
           <div className="fx-shake" ref={D.shake}>
             <div className="unit-wrap hero-wrap" ref={D.hero}><div className="breathe"><Sprite className="unit hero" c={c} /></div></div>
-            <div className={`unit-wrap mon-wrap ${kind}`} ref={D.monster}><div className="breathe slow">{kind === 'boss' && <svg className="boss-crown in-mon" data-testid="boss-crown" viewBox="0 0 64 40" aria-hidden="true"><path d="M4 36 L8 10 L22 24 L32 4 L42 24 L56 10 L60 36 Z" fill="#ffd23f" stroke="#b8860b" strokeWidth="3" strokeLinejoin="round" /><circle cx="32" cy="26" r="4" fill="#e63946" /><circle cx="16" cy="29" r="3" fill="#4cc9f0" /><circle cx="48" cy="29" r="3" fill="#4cc9f0" /></svg>}
+            <div className={`unit-wrap mon-wrap ${kind} ${bs.monsterShield > 0 ? 'has-shield' : ''}`} ref={D.monster}><div className="breathe slow">{kind === 'boss' && <svg className="boss-crown in-mon" data-testid="boss-crown" viewBox="0 0 64 40" aria-hidden="true"><path d="M4 36 L8 10 L22 24 L32 4 L42 24 L56 10 L60 36 Z" fill="#ffd23f" stroke="#b8860b" strokeWidth="3" strokeLinejoin="round" /><circle cx="32" cy="26" r="4" fill="#e63946" /><circle cx="16" cy="29" r="3" fill="#4cc9f0" /><circle cx="48" cy="29" r="3" fill="#4cc9f0" /></svg>}
               <img className={`unit monster ${kind}`} src={MONSTER_IMG[mon.img]} alt={mon.name} data-testid="monster-img" draggable={false} />
-              <img className={`unit monster ${kind} white-flash`} ref={D.flash} src={MONSTER_IMG[mon.img]} alt="" aria-hidden draggable={false} /></div></div>
+              <img className={`unit monster ${kind} white-flash`} ref={D.flash} src={MONSTER_IMG[mon.img]} alt="" aria-hidden draggable={false} /></div>
+              {bs.monsterShield > 0 && <span className="mon-shield-aura" aria-hidden>🛡 {bs.monsterShield}</span>}</div>
           </div>
           <canvas className="fx-canvas" ref={D.canvas} />
         </div>
@@ -683,7 +773,7 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
         <div className="qmeta">{review?.includes(q.key) && <span className="review-tag" data-testid="review-tag">复习</span>}{q.subject} · {q.type} · 难度{q.difficulty}
           {q.status !== '已通过' && q.status !== 'AI初审通过' && <span className="pending">{q.status}</span>}
           {tts && (cfg.manualTTS || isEn) && <button className="mini" aria-label="朗读" data-testid="tts" onClick={() => speak(tts, isEn ? 'en' : 'zh-CN')}>🔊</button>}</div>
-        <div className="qtext" data-ans={import.meta.env.DEV || (__TEST_HOOKS__ && (window as unknown as { __zyTest?: boolean }).__zyTest) ? q.answer[0] : undefined}><Tex text={q.question} /></div>
+        <div className="qtext" {...(__TEST_HOOKS__ && (window as unknown as { __zyTest?: boolean }).__zyTest ? { 'data-ans': q.answer[0] } : {})}><Tex text={q.question} /></div>
         {asking && q.type === '多选' && (
           <div className="opts">
             {q.options.map(ch => <button key={ch.key} className={`opt ${multi.includes(ch.key) ? 'sel' : ''}`} aria-pressed={multi.includes(ch.key)} data-testid={'opt-' + ch.key}
@@ -732,7 +822,7 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
             <h3>💫 血量归零</h3>
             <p>复活挑战：答对 2 道题，回到 50% 血量（每关 1 次）。</p>
             <div className="row gap16 fb-btns">
-              <button className="btn ghost" data-testid="revive-no" onClick={() => finish(bs)}>放弃</button>
+              <button className="btn ghost" data-testid="revive-no" onClick={() => finish(bs, true)}>放弃</button>
               <button className="btn" data-testid="revive-yes" onClick={() => {
                 const list = queue.filter(x => stats.current.wrong.includes(x.key));
                 setRv({ list, i: 0, right: 0 }); setPhase('revive-q'); setInput(''); setMulti([]);

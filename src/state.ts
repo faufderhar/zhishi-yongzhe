@@ -1,20 +1,21 @@
 import { MASTERED_MAX, XP_MAX } from './game/limits';
+import { DESIGN } from './game/config';
 import type { PinVault, PendingReset } from './game/pinVault';
 import { migrateVolumes } from './game/volumeMigrate';
 /* 应用级数据：设置、档案、进度（KV 存 IndexedDB） */
 import { getKV, setKV as rawSetKV } from './db';
-import { cleanUsage } from './game/sanitize';
+import { cleanUsage, cleanSettings, cleanHint } from './game/sanitize';
 /** r16 较真家长 2：覆盖恢复 / 合并写库期间（db.importAll 竖 runtimeFlags.beginRestoring，约 15 秒，之后 reload）state.ts 的保存一律不写，
     免得内存里的旧状态盖回刚恢复的数据。不加在 db.setKV 上——importAll 自己还要用它写 snapshot:last / writeRec */
+import { isInactive, isRestoring } from './runtimeFlags';
 export const restoring = isRestoring;
-const saveKV = (k: string, v: unknown) => restoring() ? Promise.resolve() : rawSetKV(k, v);
+const saveKV = (k: string, v: unknown) => (restoring() || isInactive()) ? Promise.resolve() : rawSetKV(k, v);
 const setKV = rawSetKV;
 import type { GradeKey } from './game/questions';
 import { bandConfig } from './game/grades';
 import { cleanElectives, needsElectives, ALL_SUBJECTS, type Electives } from './game/electives';
 import type { TimeLimit, Usage } from './game/playtime';
 import type { Skills } from './game/adaptive';
-import { isRestoring } from './runtimeFlags';
 export interface Settings { pinHash?: string; includePending: boolean; g1NoLimit: boolean; hsWager?: boolean; lenientTime?: boolean /* 时限宽松 ×1.5（r7） */;
   pinHint?: { q: string; a: string };            // 找回问题（答案存哈希）
   sfx?: boolean; tts?: boolean; volume?: number;  // 技术QA P3-4
@@ -43,6 +44,7 @@ export const newProfile = (name: string, grade: GradeKey, avatar = '🧒'): Prof
   ({ id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), name, avatar, grade, volumes: null, limit: { ...bandConfig(grade).dailyMinutes }, ...(needsElectives(grade) ? { electives: { ...ALL_SUBJECTS } } : {}) });
 export const DEFAULT_PROFILES = (): Profile[] => [
   { ...newProfile('小班宝贝', 'K1', '🐰'), id: 'kid-k' },
+  { ...newProfile('小学同学', '1', '🧒'), id: 'kid-p' },
   { ...newProfile('初一同学', '7', '🧑‍🎓'), id: 'kid-7' },
   { ...newProfile('高一同学', '10', '🧑‍🔬'), id: 'kid-10' },
 ];
@@ -88,20 +90,35 @@ export function repairProfile(x: unknown): Profile | null {
     ...(isObj(x.tips) ? { tips: Object.fromEntries(Object.entries(x.tips).filter(([, v]) => v === true)) as Record<string, boolean> } : {}),
     ...(isObj(x.kinderGuide) || x.kinderGuide === true ? { kinderGuide: true } : {}),
     ...(x.electNote === true ? { electNote: true } : {}),   // r17.1 r17-11：刚建好、还没进过地图的高二 / 高三档案（刷新后还提示一次）
-    ...(isObj(x.pinVault) && typeof x.pinVault.pinHash === 'string' && x.pinVault.pinHash ? { pinVault: x.pinVault as unknown as PinVault } : {}), ...(typeof x.recHash === 'string' && x.recHash ? { recHash: x.recHash } : {}) };   // r11：家长密码副本
+    ...(isObj(x.pinVault) && typeof x.pinVault.pinHash === 'string' && x.pinVault.pinHash ? { pinVault: { pinHash: x.pinVault.pinHash, ...(cleanHint(x.pinVault.pinHint) ? { pinHint: cleanHint(x.pinVault.pinHint)! } : {}), ...(typeof x.pinVault.recHash === 'string' && x.pinVault.recHash ? { recHash: x.pinVault.recHash } : {}) } as PinVault } : {}), ...(typeof x.recHash === 'string' && x.recHash ? { recHash: x.recHash } : {}) };   // r11：家长密码副本
 }
-export const loadSettings = async () => ({ ...DEFAULT_SETTINGS, ...(await guarded<Partial<Settings>>('settings', x => isObj(x) ? x as Partial<Settings> : null, () => ({}))) });
+export const loadSettings = async () => ({ ...DEFAULT_SETTINGS, ...(await guarded<Partial<Settings>>('settings', x => (cleanSettings(x) as Partial<Settings> | undefined) ?? null, () => ({}))) });
 export const saveSettings = (s: Settings) => saveKV('settings', s);
 export async function loadProfiles(): Promise<Profile[]> {
   const raw = await getKV<unknown>('profiles');
-  if (raw === undefined) { const d = DEFAULT_PROFILES(); await setKV('profiles', d); return d; }
-  if (!Array.isArray(raw)) { await quarantine('profiles', raw); const d = DEFAULT_PROFILES(); await setKV('profiles', d); return d; }
+  if (raw === undefined) { const d = DEFAULT_PROFILES(); await setKV('profiles', d); await saveKV('migrated:kid-p', 1); return d; }
+  if (!Array.isArray(raw)) { await quarantine('profiles', raw); const d = DEFAULT_PROFILES(); await setKV('profiles', d); await saveKV('migrated:kid-p', 1); return d; }
   const ok = raw.map(repairProfile).filter((p): p is Profile => !!p);
   const ids = new Set<string>(); const uniq = ok.filter(p => !ids.has(p.id) && !!ids.add(p.id));
   // r14：只有真的丢了档案（损坏 / 重复）才隔离；只是补字段、字段顺序不同就静默写回（以前每次启动都记一条 corrupt:profiles）
-  if (uniq.length !== raw.length) { await quarantine('profiles', raw); await setKV('profiles', uniq.length ? uniq : DEFAULT_PROFILES()); }
+  let list = uniq;
+  if (uniq.length !== raw.length) { await quarantine('profiles', raw); list = uniq.length ? uniq : DEFAULT_PROFILES(); await setKV('profiles', list); }
   else if (JSON.stringify(uniq) !== JSON.stringify(raw)) await setKV('profiles', uniq);
-  return uniq.length ? uniq : DEFAULT_PROFILES();
+  // 一次性迁移：旧版仅自带 3 个默认档案时补入「小学同学」，已存在小学档案或已迁移过则不动（删除后不再自动补回）
+  if (!(await getKV<number>('migrated:kid-p'))) {
+    const hasPrimary = list.some(p => p.id === 'kid-p' || (!p.grade.startsWith('K') && Number(p.grade) >= 1 && Number(p.grade) <= 6));
+    const isStarterSet = list.some(p => p.id === 'kid-k') && list.some(p => p.id === 'kid-7') && list.length < DESIGN.maxProfiles;
+    if (hasPrimary) {
+      if (list.some(p => p.id === 'kid-p')) await saveKV('migrated:kid-p', 1);
+    } else if (isStarterSet) {
+      const kIdx = list.findIndex(p => p.id === 'kid-k');
+      const entry: Profile = { ...newProfile('小学同学', '1', '🧒'), id: 'kid-p' };
+      list = [...list.slice(0, kIdx + 1), entry, ...list.slice(kIdx + 1)];
+      await saveKV('profiles', list);
+      await saveKV('migrated:kid-p', 1);
+    }
+  }
+  return list.length ? list : DEFAULT_PROFILES();
 }
 export const saveProfiles = (p: Profile[]) => saveKV('profiles', p);
 const starRec = (x: unknown) => Object.fromEntries(Object.entries(numRec(x)).map(([k, v]) => [k, Math.min(3, Math.max(0, v))]));
@@ -109,10 +126,15 @@ const numRec = (x: unknown) => isObj(x) ? Object.fromEntries(Object.entries(x).f
 /** r15 技术QA R141-5：导入 / 读取时数字夹到 [0, max] */
 const clampN = (v: unknown, max: number) => Number.isFinite(v) ? Math.min(max, Math.max(0, Number(v))) : 0;
 export const loadProgress = (pid: string) => guarded<Progress>('progress:' + pid, x => isObj(x) ? {
-  stars: starRec(x.stars), plays: isObj(x.plays) ? x.plays as Progress['plays'] : {},
+  stars: starRec(x.stars),
+  plays: isObj(x.plays) ? Object.fromEntries(Object.entries(x.plays).flatMap(([k, v]) => isObj(v) && typeof v.day === 'string' && typeof v.count === 'number' && Number.isFinite(v.count) ? [[k, { day: v.day, count: Math.min(999, Math.max(0, Math.round(v.count))) }]] : [])) : {},
   masteredStars: clampN(x.masteredStars, MASTERED_MAX), xp: clampN(x.xp, XP_MAX), ...(isObj(x.termLit) ? { termLit: Object.fromEntries(Object.entries(numRec(x.termLit)).map(([k, v]) => [k, Math.min(20, Math.max(0, Math.floor(v)))])) } : {}) } : null, emptyProgress);
 export const saveProgress = (pid: string, p: Progress) => saveKV('progress:' + pid, p);
-export const loadSkills = (pid: string) => guarded<Skills>('skills:' + pid, x => isObj(x) ? Object.fromEntries(Object.entries(x).filter(([, v]) => isObj(v) && Number.isFinite((v as { level?: number }).level))) as Skills : null, () => ({}));
+export const loadSkills = (pid: string) => guarded<Skills>('skills:' + pid, x => isObj(x) ? Object.fromEntries(Object.entries(x).flatMap(([k, v]) => {
+  if (!isObj(v)) return []; const lv = (v as { level?: unknown }).level; if (typeof lv !== 'number' || !Number.isFinite(lv)) return [];
+  const rw = (v as { right?: unknown }).right, ww = (v as { wrong?: unknown }).wrong;
+  return [[k, { level: Math.min(5, Math.max(1, Math.round(lv))), right: typeof rw === 'number' && Number.isFinite(rw) ? Math.min(1000, Math.max(0, Math.round(rw))) : 0, wrong: typeof ww === 'number' && Number.isFinite(ww) ? Math.min(1000, Math.max(0, Math.round(ww))) : 0, ...((v as { locked?: unknown }).locked === true ? { locked: true } : {}) }]];
+})) as Skills : null, () => ({}));
 export const saveSkills = (pid: string, s: Skills) => saveKV('skills:' + pid, s);
 /* r16 较真家长 2：加载和恢复 / 合并用同一套字段表（sanitize.cleanUsage，保留 spent / wrapTail / capAt）；以前这里自己重建，漏了 spent → 取消的加时刷新后又复活 */
 export const loadUsage = (pid: string) => guarded<Usage>('usage:' + pid, x => cleanUsage(x) ?? null, () => ({}));
@@ -128,7 +150,6 @@ export const STALE_AHEAD_MS = 24 * 3600e3;
 export function checkClock(c: ClockState, now: number): ClockState {
   // r15 技术QA R141-1：不再把「基准在未来 1 天以上」当成过期作废——那样关着游戏把时钟调回 50 小时就不锁了。
   // 误锁的真正来源（休眠、按本地日期字符串判定、旧版本存下的锁）都已去掉；时区变化不影响 epoch 毫秒。基准确实有误时由家长「解除锁定 / 重置计时」重设
-  if (false as boolean) { console.warn('[zy] 时钟基准在未来，作废', new Date(c.maxSeen).toISOString()); return { maxSeen: now, locked: false, staleReset: c.maxSeen }; }
   // r14.2 小萌新：锁定只由「现在的 epoch 毫秒比见过的最大值早 5 分钟以上」决定，每次都重新判定——
   // 以前存下来的 locked:true 会一直沿用（旧版本 / 时区切换造成的锁永远解不开）；时钟调回正确后自动解锁
   if (c.maxSeen && now < c.maxSeen - 5 * 60e3) return { ...c, locked: true, lockedAt: c.locked ? c.lockedAt ?? now : now };

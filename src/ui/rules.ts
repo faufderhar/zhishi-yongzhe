@@ -2,6 +2,7 @@
 import type { RoundMode } from '../game/balance';
 import type { LevelKind } from '../game/grades';
 import { starRulesFor, STAR_NOTE } from '../game/levels';
+import { sfx } from '../fx/assets';
 export type TipKey = 'partial' | 'dodge' | 'perfect' | 'guard' | 'rage' | 'challenge' | 'cap' | 'focus' | 'energy';
 export const TIP_KEYS: TipKey[] = ['partial', 'dodge', 'perfect', 'guard', 'rage', 'challenge', 'cap', 'focus', 'energy'];
 export const TIP_TEXT: Record<TipKey, string> = {
@@ -38,16 +39,5 @@ const RULES: Rule[] = [
 const BAND_OF: Record<RoundMode, string> = { p36: 'G2', j: 'J', h: 'H' };
 /** r17-7：「星星」条按年级段 + 关卡类型取一行图例 + 补充说明 */
 export const rulesFor = (m: RoundMode, kind?: LevelKind) => RULES.filter(r => r[2].includes(m)).map(r => [r[0], r[0] === '星星' ? `${starRulesFor(BAND_OF[m], kind ?? 'normal')}。${STAR_NOTE}` : r[1]] as [string, string]);
-/** 「Boss 怒了」低沉鼓声：WebAudio 合成两下低频（不依赖素材） */
-export function playRageDrum() {
-  try {
-    const AC = (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AC) return; const ac = new AC();
-    for (const t0 of [0, 0.32]) {
-      const o = ac.createOscillator(), g = ac.createGain(); o.type = 'sine'; o.frequency.setValueAtTime(90, ac.currentTime + t0); o.frequency.exponentialRampToValueAtTime(45, ac.currentTime + t0 + 0.3);
-      g.gain.setValueAtTime(0.0001, ac.currentTime + t0); g.gain.exponentialRampToValueAtTime(0.5, ac.currentTime + t0 + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + t0 + 0.35);
-      o.connect(g).connect(ac.destination); o.start(ac.currentTime + t0); o.stop(ac.currentTime + t0 + 0.4);
-    }
-    setTimeout(() => void ac.close().catch(() => {}), 1200);
-  } catch { /* */ }
-}
+/** 「Boss 怒了」低沉鼓声：走统一音效管线（受静音与音量设置控制） */
+export function playRageDrum() { sfx('rage_drum'); }

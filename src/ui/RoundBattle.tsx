@@ -17,6 +17,7 @@ import { DmgSum } from './DmgSum';
 import { reviewAllowed } from '../game/adaptive';
 import { multiRule, pickWithMulti, isMultiSel, type MultiCtx } from '../game/multi';
 import { calcD, estimateDealt, estimateInfo, estimateOverflow, phaseOverflow, newRound, resolveRound, reviveRound, intentLabel, nextIntent, roundModeOf, roundsLeft, weakOf, shortName, phaseOf, bossWeak, type Electives, type RState, type CardKind, type Wager, type ROut } from '../game/rounds';
+import { upcomingIntents, perfectWindow, tacticalAdvice, cardTacticalTag, damagePreviewHp } from '../game/tactics';
 import { skillsFor, skillById, triggerWhy, TRIGGER_TAG, ringTag, RING_TAG } from '../game/skills';
 import { SkillDetail } from './SkillDetail';
 import { guardText, phaseCapText } from '../game/dmgText';
@@ -31,6 +32,7 @@ import { answerFeedback } from '../feedback';
 import { sleep } from '../fx/motion';
 import { skinFor, softFor } from '../game/monsterSkin';
 import { newTier, nextTier, pickByTier, isConsolidating, showConsolidateTag, type Tier } from '../game/consolidate';
+import { rotateLock, isInactive } from '../runtimeFlags';
 import { useDirector, PauseOverlay, Sprite, usePauseOnHide, useWakeLock, usePauseTimeout, useForceEnd, type BattleProps } from './Battle';
 
 type Phase = 'pre' | 'chal' | 'cards' | 'bet' | 'question' | 'anim' | 'feedback' | 'revive-ask' | 'revive-q' | 'retreat';
@@ -81,9 +83,12 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
   const used = useRef<Question[]>([]);
   const [phase, setPhase] = useState<Phase>('pre');
   const [ringPop, setRingPop] = useState(false); const [ringE, setRingE] = useState<number | null>(null);   // r16.1 (y)：演出期间能量环显示结算后的值（以前停在答题前的旧值）
+  const [cards, setCards] = useState<Record<CardKind, Question> | null>(null);
   const [card, setCard] = useState<CardKind>('std');
+  const [hoverCard, setHoverCard] = useState<CardKind>('std');
   const [wager, setWager] = useState<Wager>(false);   // r15.4.2：押注开关（我方回合看题前，默认不押）
   const [q, setQ] = useState<Question | undefined>();
+  const [animPreviewHp, setAnimPreviewHp] = useState<number | undefined>();
   const [fb, setFb] = useState<{ ok: boolean; o?: ROut; text: string; partial?: boolean }>();
   const [canNext, setCanNext] = useState(true);
   const [paused, setPaused] = useState(false);
@@ -101,15 +106,20 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
   const D = useDirector(false, c, 0.75, hs, { skin, soft: softFor(cfg.band) });
   const [view, setView] = useState({ p: bs.playerHp, m: bs.monsterHp });
   const [ending, setEnding] = useState(false);
+  const busySubmitRef = useRef(false);
+  const endingRef = useRef(false);
+  const timersRef = useRef<number[]>([]);
+  const later = (fn: () => void, ms: number) => { const id = window.setTimeout(() => { timersRef.current = timersRef.current.filter(x => x !== id); fn(); }, ms); timersRef.current.push(id); return id; };
+  useEffect(() => () => { for (const id of timersRef.current) clearTimeout(id); timersRef.current = []; }, []);
   const falling = view.p <= 0 || view.m <= 0;   // 已被打到 0 血：直接倒地/defeat，不显示「战斗中…」（策划 r7）
   useWakeLock(); usePauseTimeout(paused, () => quitRef.current());
   const exhausted = useRef(false); const shownN = useRef(0), lastRev = useRef(-1); const revSet = useMemo(() => new Set(review ?? []), []);
   const reviveFailed = useRef(false); const [reviveMsg, setReviveMsg] = useState('');
   const result = (s: RState) => ({ endReason: s.over === 'lose' ? (reviveFailed.current ? 'reviveFail' as const : 'hp0' as const) : undefined, exhausted: s.over === 'retreat' && exhausted.current, win: s.over !== 'lose' || !cfg.canFail, retreat: s.over === 'retreat', turns: s.turn, correct: stats.current.correct, half: stats.current.half, total: stats.current.total, revived: s.revived, hpPct: s.playerMax ? s.playerHp / s.playerMax : 1, wrongKeys: stats.current.wrong, chalNeed: chalNeedOf(mode, kind, chalSeen.current), chalRight: chalRight.current });
   // r9：暂停超时 / 暂停里点回地图：按已答的题结算，不静默丢进度
-  const quitNow = () => { if (__TEST_HOOKS__) writeBossLog(bsRef.current, '退出'); if (!stats.current.total) { onQuit(); return; } onEnd({ ...result(bsRef.current), win: false, retreat: false, quit: true }); };
+  const quitNow = () => { if (endingRef.current) return; endingRef.current = true; if (__TEST_HOOKS__) writeBossLog(bsRef.current, '退出'); if (!stats.current.total) { onQuit(); return; } onEnd({ ...result(bsRef.current), win: false, retreat: false, quit: true }); };
   quitRef.current = quitNow;
-  useForceEnd(() => { const s = bsRef.current; if (__TEST_HOOKS__) writeBossLog(s, '超时'); onEnd({ ...result(s), win: false, retreat: false, timeUp: true }); });   // 到时强制结算：与回合上限撤退分开（技术QA R4-3）
+  useForceEnd(() => { if (endingRef.current) return; endingRef.current = true; const s = bsRef.current; const won = s.over === 'win'; if (__TEST_HOOKS__) writeBossLog(s, won ? undefined : '超时'); onEnd({ ...result(s), win: won, retreat: false, timeUp: !won }); });   // 到时强制结算：与回合上限撤退分开（技术QA R4-3）
   const mySkills = useMemo(() => skillsFor(bs.seg, c.major), [bs.seg, c.major]);
   useEffect(() => { preloadSkillArt(mySkills); }, [mySkills]);
   useEffect(() => {   // 仅自动化测试：直接播放任意技能特效（图集 / 护眼逐个检查）
@@ -129,8 +139,8 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
   const [betHint, setBetHint] = useState(false);
   /* r15.1 学霸：技能让连击一次 +2 时标出「+1 技能」，不再像是 x0 直接跳到 x2 */
   const prevCombo = useRef(0); const [comboTag, setComboTag] = useState(false);
-  useEffect(() => { if (bs.combo - prevCombo.current >= 2) { setComboTag(true); const t = setTimeout(() => setComboTag(false), 1800); prevCombo.current = bs.combo; return () => clearTimeout(t); } prevCombo.current = bs.combo; }, [bs.combo]);
-  const tip = (k: TipKey) => { if (seenTip.current[k]) return; seenTip.current[k] = true; onTip?.(k); setTipNow({ k, t: TIP_TEXT[k] }); setTimeout(() => setTipNow(x => x?.k === k ? null : x), 2500); };
+  useEffect(() => { if (bs.combo - prevCombo.current >= 2) { setComboTag(true); const t = setTimeout(() => setComboTag(false), 1800); prevCombo.current = bs.combo; return () => clearTimeout(t); } if (bs.combo < 2) setComboTag(false); prevCombo.current = bs.combo; }, [bs.combo]);
+  const tip = (k: TipKey) => { if (seenTip.current[k]) return; seenTip.current[k] = true; onTip?.(k); setTipNow({ k, t: TIP_TEXT[k] }); later(() => setTipNow(x => x?.k === k ? null : x), 2500); };
   const [rules, setRules] = useState(false);
   useEffect(() => { const show = (phase === 'cards' || phase === 'bet') && hs && wagerOn && bs.side === 'P';
     /* r15.4.3 学霸：以前是开关下面一行黄字、显示那一刻就记「看过」，测试员档案里记了看过却没注意到。现在改成弹窗，点〔知道了〕才记看过
@@ -157,13 +167,13 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
     const back = used.current.filter(x => x.difficulty > cur && x.key !== base.key && !exclude.includes(x.key) && !chalKeys.current.has(x.key) && (repCount.current.get(x.key) ?? 0) < REPEAT_CAP - 1 && !isMultiSel(x) && !isMulti(x) && x.subject === base.subject);
     const b1 = back.find(x => wr.has(x.key)) ?? back[0]; if (b1) return b1;
     /* r15.3 策划 A：只要本课 / 题池里还有比当前档更难的题（含出过的、挑战过的），挑战按钮就能点；顺序：没见过 → 以前答错 → 见过。真的一道都没有才灰 */
-    return anyHarder([...pool.current, ...priorQs.current, ...(reserve ?? []), ...(adj ?? []).flat(), ...used.current], cur, { baseKey: base.key, subject: base.subject, exclude, skip: x => !!isMultiSel(x) || !!isMulti(x), seen, wrongRun: wr }); };
+    return anyHarder([...pool.current, ...priorQs.current, ...(reserve ?? []), ...(adj ?? []).flat(), ...used.current], cur, { baseKey: base.key, subject: base.subject, exclude, skip: x => !!isMultiSel(x) || !!isMulti(x), seen, wrongRun: wr, wrongHist }); };
   const chalPick = (base: Question | undefined) => harder(base);
   const hardQ = useRef<Question | undefined>(undefined);
   const chalSeen = useRef(false), chalRight = useRef(0);   // r15.2：挑战按钮亮过没有、答对几道挑战题（初一普通关 3 星条件）
   const chooseChal = (on: boolean) => {
     if (phase !== 'chal') return;
-    if (on && !hardQ.current) { setChalMsg((normalQ.current?.difficulty ?? 0) >= 5 ? '已经是最难的题了' : '这一关没有更难的题了'); setTimeout(() => setChalMsg(''), 2000); return; }
+    if (on && !hardQ.current) { setChalMsg((normalQ.current?.difficulty ?? 0) >= 5 ? '已经是最难的题了' : '这一关没有更难的题了'); later(() => setChalMsg(''), 2000); return; }
     const x = on ? hardQ.current : normalQ.current; reveal(x); setQ(x); setChal(on); setConsol(!!x && x.difficulty < tierRef.current.base);   /* r12：标签按实际出的题 */ setPhase('question');
   };
   // r11（策划，GDD §6）：不再 3 秒自动选普通；默认普通（高亮、标「默认」），不限时，点了才出题、才开始计时
@@ -183,25 +193,38 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
     // r8：多选规则优先于「最接近难度」（只初一/高一、我方回合、第 1 回合不出、每局 1–2 道）
     // r11：统一走 drawNext（去重 + 难度回落 + 多选规则）；只有本关题全部出过才重复
     // r15 策划：复习题前 2 题不出，之后每 4 题最多 1 道（只剩复习题时才放宽）
-    const dn = (pr: (x: Question) => boolean) => { const r = drawNext(pool.current, used.current, { pred: pr, curated, seen, tier: tierRef.current, multi: (xs, pk) => pickWithMulti(xs, multiCtx(), pk), force: multiRule(multiCtx()).force ? isMultiSel : undefined, first: shownN.current === 0 && !used.current.length, boss: bossOpt(), rnd: lab?.rnd }); overRef.current = !!r.over; return r.q; };
+    const dn = (pr: (x: Question) => boolean, strictPred = false) => { const r = drawNext(pool.current, used.current, { pred: pr, strictPred, noRepeat: true, curated, seen, tier: tierRef.current, multi: (xs, pk) => pickWithMulti(xs, multiCtx(), pk), force: multiRule(multiCtx()).force ? isMultiSel : undefined, first: shownN.current === 0 && !used.current.length, boss: bossOpt(), rnd: lab?.rnd }); overRef.current = !!r.over; return r.q; };
     const revOk = reviewAllowed(shownN.current, lastRev.current);
     /* r15.1 技术QA R15-2：本关题池里非复习题出完时，先从同单元后备题 / 相邻小节补一道非复习题，实在没有才出复习题（以前直接连出 4 道复习） */
     const nonRev = (x: Question) => pred(x) && !revSet.has(x.key);
     /* r15.3 小萌新：这一局第一题不和上一局最后一题同题干（有别的题可出时） */
-    const first = shownN.current === 0 && prevStem ? dn(x => (revOk || !revSet.has(x.key)) && pred(x) && stemOf(x) !== prevStem) : undefined;
-    let q = fq ?? first ?? (revOk || !revSet.size ? dn(pred) : dn(nonRev));
-    if (!q && !revOk && revSet.size) { const add = unseenOf([...(reserve ?? []), ...(adj ?? []).flat()]).filter(x => nonRev(x) && !pool.current.some(y => y.key === x.key) && !isMultiSel(x)); if (add.length) { pool.current = [...pool.current, add[0]]; q = dn(nonRev); } }
-    if (!q) q = dn(pred);
-    if (q && isMultiSel(q)) usedMulti.current++;
+    const first = shownN.current === 0 && prevStem ? dn(x => (revOk || !revSet.has(x.key)) && pred(x) && stemOf(x) !== prevStem, true) : undefined;
+    let q = fq ?? first ?? (revOk || !revSet.size ? dn(pred, true) : dn(nonRev, true));
+    if (!q && !revOk && revSet.size) { const add = unseenOf([...(reserve ?? []), ...(adj ?? []).flat()]).filter(x => nonRev(x) && !pool.current.some(y => y.key === x.key) && !isMultiSel(x)); if (add.length) { pool.current = [...pool.current, add[0]]; q = dn(nonRev, true); } }
+    if (!q) q = dn(pred, true);
     setConsol(isConsolidating(tierRef.current) && !!q && q.difficulty < tierRef.current.base); return q; };
   /** r10：题一出现就算出过（不能靠切换刷题） */
   /** r12：本局出过的题（题号 + 规范化题干）——所有取题路径都经过 reveal 记进来 */
   const unseenOf = (xs: Question[]) => unseen(xs, used.current);
-  const reveal = (x: Question | undefined) => { if (!x) return x; if (revSet.has(x.key)) lastRev.current = shownN.current; shownN.current++; pool.current = pool.current.filter(y => y.key !== x.key); priorQs.current = priorQs.current.filter(y => y.key !== x.key); if (!used.current.includes(x)) used.current.push(x); else repCount.current.set(x.key, (repCount.current.get(x.key) ?? 0) + 1); /* r15：复用本局出过的题（挑战回退等）也计入重复次数 */ return x; };
-  const cards = useMemo(() => {
-    if (!hs || phase !== 'cards') return null;
-    /* r15.3 技术QA R152-1：高一选卡以前不看复习间隔（错题几乎覆盖整关时，复习题挤在前几题）；现在三张卡都守「前 2 题不出、每 4 题最多 1 道」，
-       本关没有非复习题先借后备 / 相邻小节的，真的只剩复习题才放宽；同档里本档案没见过的先 */
+  const reveal = (x: Question | undefined) => { if (!x) return x; if (revSet.has(x.key)) lastRev.current = shownN.current; shownN.current++; if (isMultiSel(x)) usedMulti.current++; pool.current = pool.current.filter(y => y.key !== x.key); priorQs.current = priorQs.current.filter(y => y.key !== x.key); if (!used.current.includes(x)) used.current.push(x); else repCount.current.set(x.key, (repCount.current.get(x.key) ?? 0) + 1); /* r15：复用本局出过的题（挑战回退等）也计入重复次数 */ return x; };
+  const reviveCandidates = (commit = false) => {
+    const f = unseenOf([...pool.current, ...priorQs.current.filter(x => x.difficulty <= tierRef.current.tier), ...(reserve ?? []), ...(adj ?? []).flat()])
+      .filter(x => !isMultiSel(x))
+      .filter((x, i, arr) => arr.findIndex(y => y.key === x.key) === i && !chalKeys.current.has(x.key))
+      .sort((a, b) => +revSet.has(a.key) - +revSet.has(b.key))
+      .slice(0, REVIVE.tries);   /* r15.1 R15-2：复活题非复习优先 */
+    if (commit) f.forEach(reveal);   /* r14 技术QA R13-2：按题号去重，不够 4 道才补本局错题 */
+    const capOk = (x: Question) => (repCount.current.get(x.key) ?? 0) < REPEAT_CAP - 1 && !chalKeys.current.has(x.key) && !isMultiSel(x);
+    const w0 = [...stats.current.wrongQs, ...used.current].filter((x, i, arr) => arr.findIndex(y => y.key === x.key) === i && !f.some(y => y.key === x.key) && capOk(x));
+    let out = [...f, ...w0].slice(0, REVIVE.tries);
+    if (out.length < REVIVE.need) {
+      const wFb = stats.current.wrongQs.filter((x, i, arr) => arr.findIndex(y => y.key === x.key) === i && !out.some(y => y.key === x.key) && !chalKeys.current.has(x.key) && !isMultiSel(x));
+      out = [...out, ...wFb].slice(0, REVIVE.tries);
+    }
+    if (commit) out.filter(x => !f.includes(x)).forEach(x => repCount.current.set(x.key, (repCount.current.get(x.key) ?? 0) + 1));
+    return out;
+  };
+  const pickCards = (): Record<CardKind, Question> | null => {
     const g = reviewGate(pool.current.filter(x => !isMultiSel(x)), x => revSet.has(x.key), reviewAllowed(shownN.current, lastRev.current), unseenOf([...(reserve ?? []), ...(adj ?? []).flat()]).filter(x => !isMultiSel(x) && !isMulti(x)));
     if (g.borrowed) pool.current = [...pool.current, g.borrowed];
     const rest = g.list; const unseenH = (xs: Question[]) => { const u = xs.filter(x => !seen?.has(x.key)); return u.length ? u : xs; };
@@ -211,31 +234,57 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
     const bt = !fq && kind === 'boss' ? bossTiered(nm, { seen, curated, tier: tierRef.current, boss: bossOpt()! }) : undefined;
     const base = fq ?? bt?.q ?? pickByTier(unseenH(capped.length ? capped : nm), tierRef.current, true) ?? rest[0]; if (!base) return null;
     overRef.current = bt ? bt.over : !fq && base.difficulty > tierRef.current.tier && !capped.some(x => x.difficulty <= tierRef.current.tier);
-    const near = (d: number, used: string[]) => rest.filter(x => !used.includes(x.key) && !isMulti(x)).sort((a, b) => Math.abs(a.difficulty - d) - Math.abs(b.difficulty - d))[0];
+    const near = (d: number, usedKeys: string[]) => rest.filter(x => !usedKeys.includes(x.key) && !isMulti(x)).sort((a, b) => Math.abs(a.difficulty - d) - Math.abs(b.difficulty - d))[0];
     const light = near(base.difficulty - 1, [base.key]) ?? base;
     // r12：重击卡不再因没有更难题而缺位：先多步题，再更难一档（含前序小节），都没有就用当前难度的题（倍率按难度挂钩公式自然变小）
     const heavy = rest.find(x => isMulti(x) && x.key !== base.key) ?? harder(base, [light.key]) ?? rest.find(x => !isMulti(x) && x.key !== base.key && x.key !== light.key && x.difficulty === base.difficulty) ?? base;
-    return { light, std: base, heavy } as Record<CardKind, Question>;
-  }, [phase, hs]);
+    return { light, std: base, heavy };
+  };
   // 进入每个回合：高一我方先选卡；押注；其他直接出题
   useEffect(() => {
     if (phase !== 'pre' || bs.over) return;
-    setCard('std'); setWager(false); setChal(false); normalQ.current = undefined; setInput(''); setMulti([]); setPicked(undefined); setFb(undefined);
+    setCard('std'); setWager(false); setCards(null); setQ(undefined); setAnimPreviewHp(undefined); setHoverCard('std'); setChal(false); normalQ.current = undefined; setInput(''); setMulti([]); setPicked(undefined); setFb(undefined);
     if (!pool.current.length) {   // 本关题不够撑满回合上限：重复使用已答过的题（错题优先）
-      // r12 学霸：先补本关（Boss 为整单元）里本局还没出过的题（按题号 + 题干去重）；真的全部出过才重复，并记日志
-      // r13 技术QA R12-3 / 策划：本关出完 → 同单元相邻小节（前面的先）→ 都出完才重复 1 道；不再清空「本局出过」
       const r = refill(used.current, reserve ?? [], adj ?? [], new Set(stats.current.wrong), chalKeys.current, repCount.current); pool.current = r.pool; used.current = r.used;
       const w = window as unknown as { __zyAdj?: number; __zyRepeats?: number };
       if (r.kind === 'adj') { if (__TEST_HOOKS__) w.__zyAdj = (w.__zyAdj ?? 0) + 1; console.info('[zy] 本关题池出完，补同单元相邻小节', r.pool.length); }
       if (r.kind === 'repeat') { if (__TEST_HOOKS__) w.__zyRepeats = (w.__zyRepeats ?? 0) + 1; console.warn('[zy] 本关和相邻小节都出完了，开始重复', used.current.length); }
       if (!pool.current.length) { exhausted.current = true; void retreat(bs); return; }   // r15：题都出满 2 次 → 怪物提前撤退，按撤退规则结算
     }
-    if (hs && P && !multiRule(multiCtx()).force) { setPhase('cards'); return; }   // 必出多选的回合跳过选卡（按标准卡），保证出到
-    if (bs.mode === 'j' && bs.side === 'P') { const n = take(); normalQ.current = n; hardQ.current = chalPick(n);
+    if (hs && P && !multiRule(multiCtx()).force) {
+      let cs = pickCards();
+      if (!cs) {
+        const r = refill(used.current, reserve ?? [], adj ?? [], new Set(stats.current.wrong), chalKeys.current, repCount.current);
+        pool.current = [...pool.current, ...r.pool.filter(x => !pool.current.some(y => y.key === x.key))];
+        used.current = r.used;
+        cs = pickCards();
+      }
+      if (cs) { setCards(cs); setPhase('cards'); return; }
+      const fbQ = take();
+      if (fbQ) { setQ(reveal(fbQ)); setPhase(wagerOn ? 'bet' : 'question'); return; }
+      exhausted.current = true; void retreat(bs); return;
+    }   // 必出多选的回合跳过选卡（按标准卡），保证出到
+    if (bs.mode === 'j' && bs.side === 'P') { const n = take();
+      if (!n) {
+        const r = refill(used.current, reserve ?? [], adj ?? [], new Set(stats.current.wrong), chalKeys.current, repCount.current);
+        pool.current = [...pool.current, ...r.pool.filter(x => !pool.current.some(y => y.key === x.key))];
+        used.current = r.used;
+        const n2 = take();
+        if (!n2) { exhausted.current = true; void retreat(bs); return; }
+        normalQ.current = n2; hardQ.current = chalPick(n2);
+      } else { normalQ.current = n; hardQ.current = chalPick(n); }
       // r11：出选择前就定好有没有挑战题；没有就直接出普通题，挑战按钮灰着并写明原因（不再等 3 秒、不会像被吞掉）
-      if (hardQ.current) chalSeen.current = true; setChalNone(!hardQ.current); setChalWhy(hardQ.current ? '' : whyNoHarder(tierRef.current.tier)); setQ(undefined); setPhase('chal'); return; }   // 没有更难的题：挑战按钮灰着写明原因，照样等点〔普通〕
+      if (hardQ.current) chalSeen.current = true; setChalNone(!hardQ.current); setChalWhy(hardQ.current ? '' : whyNoHarder(tierRef.current.tier)); setPhase('chal'); return; }   // 没有更难的题：挑战按钮灰着写明原因，照样等点〔普通〕
     setChalNone(false);
-    setQ(reveal(take(x => P || !isMulti(x))));
+    let pickedQ = take(x => P || !isMulti(x));
+    if (!pickedQ) {
+      const r = refill(used.current, reserve ?? [], adj ?? [], new Set(stats.current.wrong), chalKeys.current, repCount.current);
+      pool.current = [...pool.current, ...r.pool.filter(x => !pool.current.some(y => y.key === x.key))];
+      used.current = r.used;
+      pickedQ = take(x => P || !isMulti(x));
+      if (!pickedQ) { exhausted.current = true; void retreat(bs); return; }
+    }
+    setQ(reveal(pickedQ));
     setPhase(hs && wagerOn && P ? 'bet' : 'question');   // r15.4.2：必出多步题的我方回合不选卡，但看题前照样能押注；对方回合没有押注
   }, [phase, bs.turn]);
 
@@ -243,51 +292,79 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
   // r12（策划）：闪避题时限 = 我方回合同样的时限（按年级、计算 / 填空 ×1.5），最少 15 秒；完美闪避窗口 = 时限的一半
   const limit0 = cq ? timeLimitFor(cq, cfg.band, {}) : 0; const limit = limit0 && phase !== 'revive-q' && bs.side === 'M' ? Math.max(15, limit0) : limit0;
   const [timeLeft, setTimeLeft] = useState(limit);
-  const [ttsTick, setTtsTick] = useState(0);
   const [elapsed, setElapsed] = useState(0);
   const asking = phase === 'question' || phase === 'revive-q';
+  useEffect(() => { busySubmitRef.current = false; }, [phase, rv?.i, rv?.tries, cq?.key]);
   if (lab) lab.cur = asking ? cq : undefined;   // r17.1 BossLab（仅测试构建）
-  useEffect(() => { if (asking) { setTimeLeft(limit); setElapsed(0); } }, [cq?.key, asking, rv?.i]);
-  useEffect(() => { if (cq && cfg.autoTTS && asking) { const t = ttsText(cq); if (t) speak(t, cq.subject === '英语' ? 'en' : 'zh-CN'); } }, [cq?.key, asking]);
+  const qRemainRef = useRef(limit * 1000);
+  const qElapsedRef = useRef(0);
+  const qTimerKey = asking ? `${phase}:${cq?.key ?? ''}:${bs.turn}:${rv?.i ?? 0}:${rv?.tries ?? 0}` : '';
   useEffect(() => {
-    if (!asking || paused) return;
-    const t = setTimeout(() => { if (isSpeaking()) { setTtsTick(x => x + 1); return; }   // 朗读时不计时
-      if (limit && timeLeft <= 1) { setTimeLeft(0); submit(''); return; } setElapsed(e => e + 1); if (limit) setTimeLeft(x => x - 1); }, 1000); return () => clearTimeout(t);
-  }, [asking, timeLeft, elapsed, paused, limit, ttsTick]);
+    if (!qTimerKey) return;
+    qRemainRef.current = limit * 1000;
+    qElapsedRef.current = 0;
+    setTimeLeft(limit);
+    setElapsed(0);
+  }, [qTimerKey, limit]);
+  useEffect(() => { if (cq && cfg.autoTTS && asking) { const t = ttsText(cq); if (t) speak(t, cq.subject === '英语' ? 'en' : 'zh-CN'); } }, [cq?.key, asking]);
+  const submitRef = useRef(submit); submitRef.current = submit;
+  useEffect(() => {
+    if (!qTimerKey || paused) return;
+    let last = performance.now();
+    const t = window.setInterval(() => {
+      const now = performance.now(); const dt = Math.min(250, now - last); last = now;
+      if (isSpeaking() || isInactive()) return;   // 朗读或后台标签页时不计时
+      qElapsedRef.current += dt;
+      const elSec = qElapsedRef.current / 1000;
+      setElapsed(prev => Math.abs(prev - elSec) >= 0.2 ? elSec : prev);
+      if (limit > 0) {
+        qRemainRef.current = Math.max(0, qRemainRef.current - dt);
+        const sec = Math.ceil(qRemainRef.current / 1000);
+        setTimeLeft(prev => prev === sec ? prev : sec);
+        if (qRemainRef.current <= 0) { clearInterval(t); submitRef.current(''); }
+      }
+    }, 100);
+    return () => clearInterval(t);
+  }, [qTimerKey, paused, limit]);
 
   // 0 血（策划 r7）：不再停在「结算中…」；倒地 / 怪物 defeat 动作最多 0.8 s，然后直接复活或结算
   const END_MS = 450;   // r13 技术QA R12-5：高一最慢 1069 ms，留出渲染余量（原 600）；r10 R8-2：0 血 → 结算 ≤ 0.8 s（含渲染余量）
   const finish = async (s: RState, played = false) => {
-    if (ending) return; setEnding(true);
+    if (endingRef.current) return; endingRef.current = true; setEnding(true);
     const r = result(s); setPhase('anim'); if (__TEST_HOOKS__) writeBossLog(s);
     if (s.over !== 'retreat' && !played) await Promise.race([r.win ? D.dir.current?.victory() : D.dir.current?.defeat(), sleep(END_MS)]);
     if (!D.alive.current) return;
     onEnd(r);
   };
-  async function retreat(s: RState) { setBs({ ...s, over: 'retreat' }); setPhase('retreat'); await sleep(1200); if (D.alive.current) void finish({ ...s, over: 'retreat' }); }
+  async function retreat(s: RState) { setBs({ ...s, over: 'retreat' }); setPhase('retreat'); await sleep(1200); if (D.alive.current && !endingRef.current) void finish({ ...s, over: 'retreat' }); }
   async function play(show: () => Promise<unknown> | undefined) {
     setPhase('anim');
-    try { await Promise.race([show(), sleep(1500)]); } catch { /* 动画失败不影响流程 */ }
+    try { await Promise.race([show(), sleep(1800)]); } catch { /* 动画失败不影响流程 */ }
   }
   const pickCard = (k: CardKind) => { if (!cards) return; setCard(k); setQ(reveal(cards[k])); setConsol(isConsolidating(tierRef.current) && cards[k].difficulty < tierRef.current.base); setPhase('question'); };
 
   function submit(val: string) {
+    if (!cq || busySubmitRef.current || endingRef.current || paused || rotateLock() || isInactive()) return;
+    if (val !== '' && document.querySelector('.modal-back, [role="dialog"], [role="alertdialog"], .tab-inactive')) return;
     if (phase === 'question') setAnsSide(bs.side as 'P' | 'M');
-    const qq = cq!;
+    const qq = cq;
     if (phase === 'revive-q' && rv) {
+      busySubmitRef.current = true;
       const ok = val !== '' && judge(qq, qq.type === '多选' ? val.split('') : val) === 'full';
       answerFeedback(ok); const right = rv.right + (ok ? 1 : 0), tries = rv.tries + 1; setPicked(val);
-      if (right >= REVIVE.need) { const ns = reviveRound(bs); D.dir.current?.recover(); setBs(ns); setView({ p: ns.playerHp, m: ns.monsterHp }); setRv(null); setFb(undefined); D.dir.current?.float(D.dir.current.r.hero, '复活！50% 血量', 'heal'); setPhase('pre'); return; }   // 学霸报告 #7：复活后直接出新题，不再停在刚答错的题上
+      if (right >= REVIVE.need) { const ns = reviveRound(bs); if (ns.over === 'retreat') { setRv(null); setFb(undefined); void retreat(ns); return; } D.dir.current?.recover(); setBs(ns); setView({ p: ns.playerHp, m: ns.monsterHp }); setRv(null); setFb(undefined); D.dir.current?.float(D.dir.current.r.hero, '复活！50% 血量', 'heal'); setPhase('pre'); return; }   // 学霸报告 #7：复活后直接出新题，不再停在刚答错的题上
       /* r15.3 学霸：4 次机会答对 2 道——剩下的机会已经不够答对 2 道时提前结束（规则没变），并在屏幕上说清楚，不再像是少算了一次 */
       if (tries >= REVIVE.tries || REVIVE.tries - tries < REVIVE.need - right) { reviveFailed.current = true;
         setReviveMsg(tries >= REVIVE.tries ? `复活失败：${REVIVE.tries} 次机会用完，只答对 ${right} 道` : `复活失败：剩下 ${REVIVE.tries - tries} 次机会，已经不够答对 ${REVIVE.need} 道了`);
-        setRv(null); setPhase('anim'); window.setTimeout(() => { if (D.alive.current) void finish(bs); }, 2200); return; }
+        setRv(null); setPhase('anim'); later(() => { if (D.alive.current) void finish(bs, true); }, 2200); return; }
       setRv({ list: rv.list, i: (rv.i + 1) % rv.list.length, right, tries }); setInput(''); setMulti([]);
       return;
     }
     if (phase !== 'question') return;
+    busySubmitRef.current = true;
     const g = val === '' ? 'wrong' : judge(qq, qq.type === '多选' ? val.split('') : val);
     const ok = g !== 'wrong';
+    if (ok && P) setAnimPreviewHp(previewHp);
     setPicked(val); answerFeedback(g === 'full'); setFlagged(false);
     stats.current.total++;
     // r14：挑战题、重击卡（主动 +1 档）不改动当前难度计数——只有普通出题（含闪避题）计入连对 / 连错
@@ -302,51 +379,79 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
     const fast = elapsed <= (limit ? limit * PERFECT_FRACTION : PERFECT_NOLIMIT_SEC);
     const [ns, o] = resolveRound(bs, c, { correct: ok, partial: g === 'partial', subject: qq.subject, difficulty: qq.difficulty, fast, card: hs && P ? card : 'std', wager: hs && P && wagerOn ? wager : false, challenge: chal && bs.side === 'P' && bs.mode === 'j', rng: lab?.rng });
     if (__TEST_HOOKS__ && bossLog.current) { bossLog.current.rounds.push(logRound(bs, ns, o, qq, { card: hs && P ? card : 'std', wager: !!(hs && P && wagerOn && wager), challenge: !!(chal && bs.side === 'P' && bs.mode === 'j'), grade: g })); writeBossLog(ns); }
-    if (o.partial) tip('partial'); if (o.energyGain) tip('energy'); if (o.perfect && bs.perfectOn) tip('focus'); if (o.dodged && o.side === 'M') tip('dodge');   /* r12：「运气好闪开」只在怪物回合 */ if (o.perfect) tip('perfect'); if (o.guardUsed) tip('guard'); if (o.capped) tip('cap');
-    if (o.rage) { tip('rage'); setRageAnim(true); playRageDrum(); setTimeout(() => setRageAnim(false), 1400); }
+    if (o.partial) tip('partial'); if (o.energyGain) tip('energy'); if (o.perfect && bs.perfectOn) tip('focus'); if (o.dodged && o.side === 'P') tip('dodge');   /* 我方回合答错幸运闪开 */ if (o.perfect) tip('perfect'); if (o.guardUsed) tip('guard'); if (o.capped) tip('cap');
+    if (o.rage) { tip('rage'); setRageAnim(true); playRageDrum(); later(() => setRageAnim(false), 1400); }
     const k = o.skill;
     /* r16.1 (y) Boss补测裁定_r17 §3：横幅小字说明这次是「幸运触发」「能量满」还是「保底触发」（同 roll 的判定，只是文案）；能量环马上显示结算后的值 */
     const skTag = k ? TRIGGER_TAG[triggerWhy(bs.sk, bs.seg, bs.energy + o.energyGain)] : undefined; setRingE(ns.energy);
     const d = D.dir.current;
     // r8b：致命一击在命中帧之后不再等受击/收招动作，直接进怪物 defeat（≤0.8 s）→ 结算
     /* r15.4.2 学霸：护盾挡掉的点数在命中时飘字显示——这一击打死怪物（直接去结算、看不到反馈文字）时也能看到 */
-    const shieldFloat = () => { if (o.absorbed) setTimeout(() => D.dir.current?.float(D.dir.current.r.monster, `🛡 护盾挡掉 ${o.absorbed}`, 'soft'), 120); };
+    const shieldFloat = () => { if (o.absorbed) later(() => D.dir.current?.float(D.dir.current.r.monster, `🛡 护盾挡掉 ${o.absorbed}`, 'soft'), 120); };
     /* r16.1 (w) Boss补测裁定_r17 §2：打穿第一阶段线时飘字说明多出的不会带到下一阶段（溢出不带入，数值不变；r17-5 文案「🚧 阶段线」） */
-    const ovN = phaseOverflow(o); const guardFloat = () => { if (ovN > 0) setTimeout(() => D.dir.current?.float(D.dir.current.r.monster, guardText(ovN), 'soft'), o.absorbed ? 420 : 160); };
+    const ovN = phaseOverflow(o); const guardFloat = () => { if (ovN > 0) later(() => D.dir.current?.float(D.dir.current.r.monster, guardText(ovN), 'soft'), o.absorbed ? 420 : 160); };
     let hitDone = () => {}; const hitP = new Promise<void>(r => { hitDone = r; });
-    const show = k && d && o.side === 'P'   // 攻击技能：横幅 + 技能特效替代普攻演出，命中帧结算数字（≤1.5 s）
-      ? async () => { await d.playSkill(k, { maxMs: 1450, tag: skTag, onImpact: () => { hitDone(); setView(v => ({ ...v, m: ns.monsterHp })); d.float(d.r.monster, `✨${k.name} ` + (o.hits.length > 1 ? o.hits.map(x => '-' + x).join(' ') : '-' + o.dealt), 'crit'); shieldFloat(); guardFloat(); } }); }   /* r15.4.2 学霸：技能打出来的数字前写技能名（预计伤害不含技能，以前看不出为什么多了） */
-      : k && d ? async () => { await sleep(250); await d.playSkill(k, { maxMs: 1000, tag: skTag, onImpact: () => { setView(v => ({ ...v, p: ns.playerHp })); if (o.healed) d.float(d.r.hero, '+' + o.healed, 'heal'); } }); }   // 守护技能：闪避后 ≤1.0 s
-      : o.side === 'P'
-      ? ok ? () => D.dir.current?.playerAttack({ subject: qq.subject, major: c.major, dealt: o.dealt, crit: ns.combo >= 3, dodge: false, healed: o.healed, onImpact: () => { hitDone(); setView(v => ({ ...v, m: ns.monsterHp })); shieldFloat(); guardFloat(); } })
-        : o.taken ? () => D.dir.current?.monsterAttack(o.taken, () => setView(v => ({ ...v, p: ns.playerHp }))) : () => sleep(500)
-      : o.taken ? () => D.dir.current?.monsterAttack(o.taken, () => setView(v => ({ ...v, p: ns.playerHp }))) : () => sleep(500);
     const lethal = o.side === 'P' && ns.over === 'win';
+    const show = k && d && o.side === 'P'   // 攻击技能：角色起手 + 技能特效 + 多段受击节奏（≤1.5 s）
+      ? async () => {
+          let hitAnim: Promise<void> = Promise.resolve();
+          void d.heroSkillCast();
+          await d.playSkill(k, { maxMs: 1450, tag: skTag, onImpact: () => {
+            hitDone();
+            setAnimPreviewHp(undefined);
+            setView(v => ({ ...v, m: o.hits.length > 1 ? Math.max(ns.monsterHp, bs.monsterHp - o.hits[0]) : ns.monsterHp, p: ns.playerHp }));
+            d.float(d.r.monster, `✨${k.name} ` + (o.hits.length > 1 ? o.hits.map(x => '-' + x).join(' ') : '-' + o.dealt), 'crit');
+            shieldFloat(); guardFloat();
+            if (o.healed) d.healHero(o.healed);
+            if (o.phaseShift) void d.bossPhaseBreak(!!o.rage);
+            hitAnim = d.skillMonsterHit(o.hits, { crit: ns.combo >= 3, onStep: step => { if (step > 0) setView(v => ({ ...v, m: ns.monsterHp })); } });
+          } });
+          if (!lethal) await hitAnim;
+        }   /* r15.4.2 学霸：技能打出来的数字前写技能名（预计伤害不含技能，以前看不出为什么多了） */
+      : k && d ? async () => {
+          await (o.brokeCharge ? d.breakCharge(true) : o.brokeShield ? d.breakShield(true) : o.intent === 'idle' ? d.monsterIdleSnooze() : d.dodgeMonster({ heavy: o.intent === 'heavy' && !bs.chargeBroken, perfect: o.perfect, fast: true }));
+          await d.playSkill(k, { maxMs: 1000, tag: skTag, onImpact: () => {
+            setView(v => ({ ...v, p: ns.playerHp }));
+            if (o.healed) d.healHero(o.healed);
+            if (o.downgraded) void d.downgradeEffect();
+          } });
+        }   // 守护技能：先闪避/破招再放技能
+      : o.side === 'P'
+      ? ok ? () => d?.playerAttack({ subject: qq.subject, major: c.major, dealt: o.dealt, crit: ns.combo >= 3, dodge: false, healed: o.healed, onImpact: () => { hitDone(); setAnimPreviewHp(undefined); setView(v => ({ ...v, m: ns.monsterHp, p: ns.playerHp })); shieldFloat(); guardFloat(); if (o.phaseShift) void d.bossPhaseBreak(!!o.rage); } })
+        : o.taken ? () => d?.monsterAttack(o.taken, () => setView(v => ({ ...v, p: ns.playerHp })), { guarded: o.guardUsed })
+        : o.dodged ? () => d?.dodgeMonster({ counter: true }) : () => sleep(350)
+      : o.taken ? () => d?.monsterAttack(o.taken, () => setView(v => ({ ...v, p: ns.playerHp })), { heavy: o.intent === 'heavy' && !bs.chargeBroken, guarded: o.guardUsed })
+      : o.brokeCharge ? () => d?.breakCharge()
+      : o.brokeShield ? () => d?.breakShield()
+      : o.gotShield ? () => d?.monsterShieldUp(ns.shield)
+      : o.intent === 'charge' && !ok ? () => d?.monsterCharge()
+      : o.intent === 'idle' ? () => d?.monsterIdleSnooze()
+      : ok ? () => d?.dodgeMonster({ heavy: o.intent === 'heavy' && !bs.chargeBroken, perfect: o.perfect })
+      : () => sleep(350);
     void play(lethal ? () => Promise.race([show(), hitP.then(() => sleep(120))]) : show).then(() => {
-      if (!D.alive.current) return;
+      if (!D.alive.current || endingRef.current) return;
+      setAnimPreviewHp(undefined);
       setView({ p: ns.playerHp, m: ns.monsterHp }); setBs(ns); setRingE(null);
       const full = g === 'full';   // 漏选不算答对（策划裁定 6）：显示解析，至少停 2 秒
       setFb({ ok: full, o, partial: g === 'partial', text: (full ? '✔ 正确！' : g === 'partial' ? '◐ 漏选了！' : val === '' ? '⏰ 超时了！' : '✘ 答错了！') + o.text + (k ? ` ✨${k.name}：${k.effectText}` : '') + (o.guardUsed ? '（护体：只受 70%）' : '') });
       if (ns.over === 'win') { void finish(ns); return; }
       if (ns.over === 'lose') {   // 直接倒地 → 复活挑战 / 结算
-        
         void Promise.race([D.dir.current?.defeat(), sleep(END_MS)]).then(() => {
-          if (!D.alive.current) return;
-          
-          if (cfg.canFail && !ns.revived && stats.current.wrongQs.length >= 1) { setPhase('revive-ask'); return; }
+          if (!D.alive.current || endingRef.current) return;
+          if (cfg.canFail && !ns.revived && stats.current.wrongQs.length >= 1 && reviveCandidates(false).length >= REVIVE.need) { setPhase('revive-ask'); return; }
           void finish(ns, true);
         });
         return;
       }
       setCanNext(full); setPhase('feedback');
-      if (!full) setTimeout(() => setCanNext(true), 2000);   // 解析至少停 2 秒（规格 §1）
+      if (!full) later(() => setCanNext(true), 2000);   // 解析至少停 2 秒（规格 §1）
     });
   }
   function next() {
     const s = bs;
     if (s.over === 'lose') {
       const list = stats.current.wrongQs;
-      if (cfg.canFail && !s.revived && list.length >= 1) { setPhase('revive-ask'); return; }
+      if (cfg.canFail && !s.revived && list.length >= 1 && reviveCandidates(false).length >= REVIVE.need) { setPhase('revive-ask'); return; }
       void finish(s); return;
     }
     if (s.over === 'retreat') { void retreat(s); return; }
@@ -360,6 +465,63 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
   const showQ = cq && !ending && (asking || phase === 'feedback' || phase === 'anim');
   const left = roundsLeft(bs);
   const curTurn = Math.min(bs.turn + (phase === 'feedback' || bs.over ? 0 : 1), bs.cap);
+  const nextRef = useRef(next); nextRef.current = next;
+  const chalRef = useRef(chooseChal); chalRef.current = chooseChal;
+  useEffect(() => {
+    if (paused || ringPop || intentPop || rules || betHint) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat || rotateLock()) return;
+      if (document.querySelector('.modal-back, [role="dialog"], [role="alertdialog"], .tab-inactive')) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (phase === 'feedback' && canNext && (e.key === 'Enter' || e.key === ' ')) {
+        if (tag === 'BUTTON') return;
+        e.preventDefault(); nextRef.current();
+      } else if (phase === 'chal') {
+        if (e.key === '1') { e.preventDefault(); chalRef.current(false); }
+        else if (e.key === '2' && hardQ.current) { e.preventDefault(); chalRef.current(true); }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [phase, canNext, paused, ringPop, intentPop, rules, betHint]);
+
+  const qEst = useMemo(() => {
+    if (!P || phase !== 'question' || !cq) return null;
+    const inp = { subject: cq.subject, difficulty: cq.difficulty, card: hs ? card : 'std' as CardKind, wager: hs && wagerOn ? wager : false, challenge: chal && bs.mode === 'j' };
+    const est = estimateDealt(bs, c, inp);
+    const raw = bs.shield > 0 ? estimateDealt({ ...bs, shield: 0 }, c, inp) : est;
+    const ov = estimateOverflow(bs, c, inp);
+    const info = estimateInfo(bs, c, inp);
+    return { est, raw, ov, info };
+  }, [P, phase, cq, bs, c, hs, card, wagerOn, wager, chal]);
+  const cardViews = useMemo(() => {
+    if (!hs || phase !== 'cards' || !cards) return null;
+    return (['light', 'std', 'heavy'] as CardKind[]).map(k => {
+      const qk = cards[k];
+      const inp = { subject: qk.subject, difficulty: qk.difficulty, card: k };
+      return {
+        k,
+        q: qk,
+        ct: cardTacticalTag(bs, c, qk, k, wagerOn ? wager : false),
+        est: estimateDealt(bs, c, inp),
+        wagerEst: wagerOn ? estimateDealt(bs, c, { ...inp, wager: true }) : 0,
+        info: estimateInfo(bs, c, inp),
+      };
+    });
+  }, [hs, phase, cards, bs, c, wagerOn, wager]);
+  const cardPreview = useMemo(() => {
+    if (!hs || phase !== 'cards' || !cards) return null;
+    const k = hoverCard;
+    return estimateDealt(bs, c, { subject: cards[k].subject, difficulty: cards[k].difficulty, card: k, wager: wagerOn ? wager : false });
+  }, [hs, phase, cards, hoverCard, bs, c, wagerOn, wager]);
+  const previewHp = phase === 'anim' ? animPreviewHp : qEst ? damagePreviewHp(view.m, qEst.est) : cardPreview !== null ? damagePreviewHp(view.m, cardPreview) : undefined;
+  const intentQueue = useMemo(() => upcomingIntents(bs, 3), [bs]);
+  const pw = bs.perfectOn && !P && asking && phase !== 'revive-q' ? perfectWindow(limit, elapsed, bs.perfectOn) : null;
+  const rt = ringTag(bs.sk, bs.seg, c.major, bs.side as 'P' | 'M', ringE ?? bs.energy, { combo: bs.combo, wager: hs && P && wagerOn ? wager : false });
+  const advice = !bs.over && (phase === 'question' || phase === 'cards' || phase === 'bet' || phase === 'chal')
+    ? tacticalAdvice(bs, c, { side: P ? 'P' : 'M', question: cq, estDealt: qEst?.est, estOverflow: qEst?.ov, ringMust: rt === 'must' })
+    : null;
   return (
     <div className={`battle ${cfg.theme} ${cfg.stats} rounds side-${bs.side}`}>
       <div className="hud">
@@ -367,11 +529,10 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
         {asking ? (limit ? <span className={`timer ${timeLeft <= 5 ? 'low' : ''}`} data-testid="timer">⏱ {timeLeft}s</span> : <span>⏱ 不限时</span>) : <span className="timer-slot" aria-hidden>⏱ 00s</span>}{/* r17.1 N2：选卡时给计时留位，顶栏不跳 */}
         <span data-testid="combo">连击 x{bs.combo}{comboTag && <small className="combo-tag" data-testid="combo-skill" title="技能让这次连击多 +1，前面的数字已经算进去了">含技能 +1</small>}{/* r15.4 学霸：数字已包含技能那 1 次（答对 +1、技能再 +1） */}</span>
         {bs.perfectOn && <span data-testid="focus">专注 {'◆'.repeat(bs.focus)}{'◇'.repeat(FOCUS_MAX - bs.focus)}</span>}
-        {(() => { const rt = ringTag(bs.sk, bs.seg, c.major, bs.side as 'P' | 'M', ringE ?? bs.energy); return (   /* r17-6：标签「满5必放」/「答对必放」 */
         <button className={`energy-ring${rt === 'must' ? ' must' : ''}`} data-testid="energy" aria-label={`能量 ${ringE ?? bs.energy}/${ENERGY_CAP}（${RING_TAG[rt]}），点开看技能说明`} data-e={ringE ?? bs.energy} data-tag={rt} onClick={() => setRingPop(true)}>
           <svg viewBox="0 0 40 40" aria-hidden>{Array.from({ length: ENERGY_CAP }, (_, i) => { const a0 = (i / ENERGY_CAP) * 2 * Math.PI - Math.PI / 2 + 0.08, a1 = ((i + 1) / ENERGY_CAP) * 2 * Math.PI - Math.PI / 2 - 0.08;
             return <path key={i} d={`M ${20 + 16 * Math.cos(a0)} ${20 + 16 * Math.sin(a0)} A 16 16 0 0 1 ${20 + 16 * Math.cos(a1)} ${20 + 16 * Math.sin(a1)}`} fill="none" strokeWidth="5" strokeLinecap="round" stroke={i < (ringE ?? bs.energy) ? '#ffd54a' : 'rgba(255,255,255,.25)'} />; })}
-            <text x="20" y="25" textAnchor="middle" fontSize="13" fill="#fff">⚡</text></svg>{ringE ?? bs.energy}/{ENERGY_CAP}<small className="ring-tag" data-testid="energy-tag">{RING_TAG[rt]}</small></button>); })()}
+            <text x="20" y="25" textAnchor="middle" fontSize="13" fill="#fff">⚡</text></svg>{ringE ?? bs.energy}/{ENERGY_CAP}<small className="ring-tag" data-testid="energy-tag">{RING_TAG[rt]}</small></button>
         <span className="grow" />
         <span data-testid="turn" className={`turn-no ${left <= 2 ? 'warn' : ''}`} aria-label={`第 ${curTurn} 回合，最多 ${Math.min(bs.cap, maxTurns)} 回合`}>第 {curTurn} 回合{maxTurns < bs.cap ? <small className="turn-note" data-testid="turn-note">（题少，最多 {maxTurns} 回合）</small> : <small className="turn-cap" data-testid="turn-cap">（最多 {bs.cap}）</small>}</span>   {/* r17.4 学霸 L1：以前「第 1 回合 / 14」像进度（要打满 14 回合），其实 14 是上限，3 回合打死就结束 → 写成「第 1 回合（最多 14）」 */}
         <span className="grow" />
@@ -384,34 +545,39 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
       <div className="arena">
         <div className="mon-info">
           <b>{kind === 'boss' ? '👑 ' : kind === 'elite' ? '⚡ ' : ''}<span data-testid="monster-name">{mon.name}</span>{bs.def.phases && ` · 第 ${phaseOf(bs) + 1} 阶段${weakOf(bs) ? `（弱点 ${weakOf(bs)}）` : ''}${bs.rage ? ' · 怒' : ''}`}</b>
-          {bs.def.phases ? (() => { const f = bs.def.phases[1].hp, p0 = view.m > f; return <div className="seg-bar" data-testid="boss-bar" style={{ ['--seg' as string]: `${(f / bs.monsterMax) * 100}%` }}><Bar label="" v={view.m} max={bs.monsterMax} cls={`mhp ${p0 ? '' : 'phase2'}`} /><i className="seg-mark" aria-hidden /></div>; })()   /* r10：两阶段 Boss 一条总血条分两段，进二阶段不回满 */
-            : <Bar label="" v={view.m} max={bs.monsterMax} cls="mhp" />}
+          {bs.def.phases ? (() => { const f = bs.def.phases[1].hp, p0 = view.m > f; return <div className="seg-bar" data-testid="boss-bar" style={{ ['--seg' as string]: `${(f / bs.monsterMax) * 100}%` }}><Bar label="" v={view.m} max={bs.monsterMax} cls={`mhp ${p0 ? '' : 'phase2'}`} preview={previewHp} /><i className="seg-mark" aria-hidden /></div>; })()   /* r10：两阶段 Boss 一条总血条分两段，进二阶段不回满 */
+            : <Bar label="" v={view.m} max={bs.monsterMax} cls="mhp" preview={previewHp} />}
           <button className={`intent intent-${nextIntent(bs)} ${il.grey ? 'grey' : ''} ${!P && asking ? 'now' : ''}`} data-testid="intent" data-intent={nextIntent(bs)} onClick={() => setIntentPop(true)} aria-label={'怪物意图：' + il.long}>
             {il.short} ⓘ{bs.shield > 0 && <span data-testid="mshield">（怪物护盾 {bs.shield}：挡你下一击）</span>}{/* r15.4 学霸：护盾是怪物挡你的攻击，不减你受到的伤害——写在标签上，免得以为能替你挡 */}</button>
-          {!P && asking && <div className="intent-now" data-testid="intent-now">{il.long}</div>}
+          {intentQueue.length > 1 && <div className="intent-queue" data-testid="intent-queue" aria-label="后续招式预告"><span>随后</span>{intentQueue.slice(1).map((u, idx) => <span key={idx} className={`iq-item intent-${u.intent}`}>{u.short}</span>)}</div>}
+          {!P && asking && phase !== 'revive-q' && <div className="intent-now" data-testid="intent-now">{il.long}</div>}
         </div>
         <div className="stage" ref={D.stage}>
           <div className="fx-shake" ref={D.shake}>
             {bs.guard && <div className="guard-badge" data-testid="guard" title="护体：下一次受伤只受 70%" aria-label="护体：下一次受伤只受 70%">🛡️</div>}
-            <div className={`unit-wrap hero-wrap ${fb?.o?.dodged || fb?.o?.perfect ? 'sidestep' : ''}`} ref={D.hero}><div className="breathe"><Sprite className="unit hero" c={c} /></div></div>
-            <div className={`unit-wrap mon-wrap ${kind} ${phase === 'retreat' ? 'retreating' : ''} ${rageAnim ? 'rage-pop' : ''} ${bs.rage ? 'raged' : ''}`} ref={D.monster} style={skin?.hue ? { filter: `hue-rotate(${skin.hue}deg)` } : undefined}><div className="breathe slow">{kind === 'boss' && <svg className="boss-crown in-mon" data-testid="boss-crown" viewBox="0 0 64 40" aria-hidden="true"><path d="M4 36 L8 10 L22 24 L32 4 L42 24 L56 10 L60 36 Z" fill="#ffd23f" stroke="#b8860b" strokeWidth="3" strokeLinejoin="round" /><circle cx="32" cy="26" r="4" fill="#e63946" /><circle cx="16" cy="29" r="3" fill="#4cc9f0" /><circle cx="48" cy="29" r="3" fill="#4cc9f0" /></svg>}
+            <div className={`unit-wrap hero-wrap ${bs.guard ? 'has-guard' : ''} ${bs.focus > 0 ? `has-focus focus-${bs.focus}` : ''}`} ref={D.hero}><div className="breathe"><Sprite className="unit hero" c={c} /></div></div>
+            <div className={`unit-wrap mon-wrap ${kind} ${phase === 'retreat' ? 'retreating' : ''} ${rageAnim ? 'rage-pop' : ''} ${bs.rage ? 'raged' : ''} ${bs.shield > 0 ? 'has-shield' : ''} ${!bs.over && phase !== 'retreat' && nextIntent(bs) === 'heavy' && !bs.chargeBroken ? 'charging' : ''}`} ref={D.monster} style={skin?.hue ? { filter: `hue-rotate(${skin.hue}deg)` } : undefined}><div className="breathe slow">{kind === 'boss' && <svg className="boss-crown in-mon" data-testid="boss-crown" viewBox="0 0 64 40" aria-hidden="true"><path d="M4 36 L8 10 L22 24 L32 4 L42 24 L56 10 L60 36 Z" fill="#ffd23f" stroke="#b8860b" strokeWidth="3" strokeLinejoin="round" /><circle cx="32" cy="26" r="4" fill="#e63946" /><circle cx="16" cy="29" r="3" fill="#4cc9f0" /><circle cx="48" cy="29" r="3" fill="#4cc9f0" /></svg>}
               <img className={`unit monster ${kind}`} src={MONSTER_IMG[mon.img]} alt={mon.name} data-testid="monster-img" draggable={false} />
-              <img className={`unit monster ${kind} white-flash`} ref={D.flash} src={MONSTER_IMG[mon.img]} alt="" aria-hidden draggable={false} /></div></div>
+              <img className={`unit monster ${kind} white-flash`} ref={D.flash} src={MONSTER_IMG[mon.img]} alt="" aria-hidden draggable={false} /></div>
+              {bs.shield > 0 && <span className="mon-shield-aura" aria-hidden>🛡 {bs.shield}</span>}</div>
           </div>
           {rageAnim && <div className="rage-banner" data-testid="rage">Boss 怒了！攻击 +20%</div>}   {/* r10 R9-6：放在怪物区，不压题干 */}
           {fb?.o?.phaseShift && phase === 'feedback' && <div className="perfect-pop phase-pop" data-testid="phase-shift">{fb.o.rage ? 'Boss 怒了！攻击 +20%' : '第二阶段！'}</div>}
           {fb?.o?.perfect && phase === 'feedback' && <div className="perfect-pop" data-testid="perfect">完美闪避！</div>}
           <canvas className="fx-canvas" ref={D.canvas} />
         </div>
+        {advice && <div className={`tactical-tip tone-${advice.tone}`} data-testid="tactical-tip">{advice.icon} {advice.text}</div>}
         <div className="hero-name">{c.name}</div>
       </div>
       <div className="quiz">
-        {phase === 'cards' && cards && (
+        {pw && pw.show && <div className={`perfect-meter ${pw.active ? 'active' : 'expired'}`} data-testid="perfect-meter"><span className="pm-label">{pw.active ? `⚡ 完美闪避窗口 ${pw.leftSec === 0 ? '<1s' : pw.leftSec + 's'}` : '完美闪避窗口已过'}</span><span className="pm-track"><span className="pm-fill" style={{ transform: `scaleX(${pw.pct})` }} /></span></div>}
+        {phase === 'cards' && cardViews && (
           <div className="cards card-pick" data-testid="cards"><p>选一张题卡</p><div className="row gap16">
-            {(['light', 'std', 'heavy'] as CardKind[]).map(k => <button key={k} className={`qcard ${k}`} data-testid={'card-' + k} onClick={() => pickCard(k)}>
-              <b>{CARDS[k].label}</b><span>{cards[k].subject}{cards[k].subject === c.major ? <em className="card-major" data-testid={'card-major-' + k}>（主修 ×1.2{PASSIVE_MATH(c) ? ` · ${shortName(c)} ×1.1` : ''}）</em> : null} · 难度 {cards[k].difficulty}{isMulti(cards[k]) ? ' · 多步题' : ''}</span>
-              <small data-testid={'card-mult-' + k}>伤害 ×{CARDS[k].out} · 答错反击 ×{CARDS[k].ctr}</small>{CARDS[k].out !== 1 && <small className="card-note" data-testid={'card-note-' + k}>题越难效果越足{cardOut(CARDS[k].out, cards[k].difficulty) !== CARDS[k].out ? ` · 本题 ×${+cardOut(CARDS[k].out, cards[k].difficulty).toFixed(2)}` : ''}</small>}{/* r17.1 D15 §6.2 A：第一行基础值，第二行灰色写本题生效值 */}
-              <small className="card-dmg" data-testid={'card-dmg-' + k}>本题预计伤害 ≈ {estimateDealt(bs, c, { subject: cards[k].subject, difficulty: cards[k].difficulty, card: k })}{wagerOn ? `（押注 ≈ ${estimateDealt(bs, c, { subject: cards[k].subject, difficulty: cards[k].difficulty, card: k, wager: true })}）` : ''}</small><DmgSum d={estimateInfo(bs, c, { subject: cards[k].subject, difficulty: cards[k].difficulty, card: k })} detail={false} tid={'card-sum-' + k} onCard /></button>)}   {/* r15.2 策划：高一题卡显示预计伤害（不含技能、护盾、押注；数值不变） */}
+            {cardViews.map(({ k, q: qk, ct, est, wagerEst, info }) => <button key={k} className={`qcard ${k}`} data-testid={'card-' + k} onMouseEnter={() => setHoverCard(k)} onFocus={() => setHoverCard(k)} onClick={() => pickCard(k)}>
+              <b>{CARDS[k].label}</b><span>{qk.subject}{qk.subject === c.major ? <em className="card-major" data-testid={'card-major-' + k}>（主修 ×1.2{PASSIVE_MATH(c) ? ` · ${shortName(c)} ×1.1` : ''}）</em> : null} · 难度 {qk.difficulty}{isMulti(qk) ? ' · 多步题' : ''}</span>
+              <small data-testid={'card-mult-' + k}>伤害 ×{CARDS[k].out} · 答错反击 ×{CARDS[k].ctr}</small>{CARDS[k].out !== 1 && <small className="card-note" data-testid={'card-note-' + k}>题越难效果越足{cardOut(CARDS[k].out, qk.difficulty) !== CARDS[k].out ? ` · 本题 ×${+cardOut(CARDS[k].out, qk.difficulty).toFixed(2)}` : ''}</small>}{/* r17.1 D15 §6.2 A：第一行基础值，第二行灰色写本题生效值 */}
+              <small className="card-dmg" data-testid={'card-dmg-' + k}>本题预计伤害 ≈ {est}{wagerOn ? `（押注 ≈ ${wagerEst}）` : ''}</small><DmgSum d={info} detail={false} tid={'card-sum-' + k} onCard />
+              {ct && <small className={`card-tactic tone-${ct.tone}`}>{ct.text}</small>}</button>)}   {/* r15.2 策划：高一题卡显示预计伤害（不含技能、护盾、押注；数值不变） */}
           </div></div>
         )}
         {(phase === 'cards' || phase === 'bet') && hs && wagerOn && P && <BetToggle on={wager} set={setWager} />}
@@ -427,13 +593,12 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
           {phase === 'revive-q' && <div className="revive-banner">复活挑战：答对 2 题（已对 {rv?.right ?? 0}，剩 {REVIVE.tries - (rv?.tries ?? 0)} 次机会）</div>}
           <div className="qmeta"><span className="qmeta-txt">{review?.includes(cq.key) && <span className="review-tag" data-testid="review-tag">复习</span>}{phase !== 'revive-q' && (P ? '⚔ 攻击题' : '🛡 闪避题')} · {cq.subject} · {cq.type} · 难度{cq.difficulty}{phase !== 'revive-q' ? <span data-testid="tier-now">（当前难度 {tierNow || tierRef.current.tier}{(tierNow || tierRef.current.tier) >= tierCap(tierRef.current.base) ? '，普通题最高' : ''}{cq.difficulty > (tierNow || tierRef.current.tier) ? (chal || card === 'heavy' ? '，这题难一档' : overRef.current ? `，这${kind === 'boss' ? '一章' : '一关'}难度 ${tierNow || tierRef.current.tier} 及以下的题这局都出过了，这题更难` : '') : cq.difficulty < (tierNow || tierRef.current.tier) ? '，这题更容易' : ''}）</span> : null}{hs && P && phase !== 'revive-q' ? ` · ${CARDS[card].label}` : ''}{wager && P && phase !== 'revive-q' ? ' · 押注' : ''}{chal && P && phase !== 'revive-q' && <span className="chal-tag" data-testid="chal-tag"> · 🔥 挑战题</span>}{/* r15.3 学霸：选了普通题后，题卡标题不再写「挑战题 · 这一回合没有更难的题」 */}
             {cq.status !== '已通过' && cq.status !== 'AI初审通过' && <span className="pending">{cq.status}</span>}
+            {consol && showConsolidateTag(cfg.band) && phase !== 'revive-q' && <span className="consol-tag" data-testid="consol-tag">巩固题</span>}
             </span>{tts && (cfg.manualTTS || isEn) && <button className="mini" aria-label="朗读" data-testid="tts" onClick={() => speak(tts, isEn ? 'en' : 'zh-CN')}>🔊</button>}</div>
-          {P && phase === 'question' && (() => { const inp = { subject: cq.subject, difficulty: cq.difficulty, card: hs ? card : 'std' as CardKind, wager: hs && wagerOn ? wager : false, challenge: chal && bs.mode === 'j' }; const est = estimateDealt(bs, c, inp), raw = bs.shield > 0 ? estimateDealt({ ...bs, shield: 0 }, c, inp) : est;
+          {P && phase === 'question' && qEst && (() => { const { est, raw, ov, info } = qEst;
             /* r15.4.1 学霸：有护盾时写明「护盾挡掉 n」——预计伤害一直是挡完以后的数，以前只写「已含护盾」，看起来像护盾没挡 */
-            const ov = estimateOverflow(bs, c, inp);
-            return <small className="q-dmg" data-testid="q-dmg" data-raw={raw} data-est={est} data-over={ov}>本题答对预计伤害 ≈ {est}{ov > 0 && <b data-testid="q-dmg-phase">（{phaseCapText(est)}）</b>}{raw > est && <b data-testid="q-dmg-shield">（护盾挡掉 {raw - est}，没有护盾是 {raw}）</b>}<em className="q-dmg-sk" data-testid="q-dmg-sk">技能另算</em><span className="hint">（已含连击{hs ? '、押注' : ''}{bs.mode === 'j' ? '、挑战' : ''}、被动、护盾；技能触发时另外乘）</span><DmgSum d={estimateInfo(bs, c, inp)} detail={false} tid="q-sum" /></small>; })()}   {/* r15.3 学霸：和 resolveRound 同一套结算 */}
-          {consol && showConsolidateTag(cfg.band) && phase !== 'revive-q' && <span className="consol-tag" data-testid="consol-tag">巩固题</span>}
-          <div className="qtext" data-ans={import.meta.env.DEV || (__TEST_HOOKS__ && (window as unknown as { __zyTest?: boolean }).__zyTest) ? cq.answer[0] : undefined}><Tex text={cq.question} /></div>
+            return <small className="q-dmg" data-testid="q-dmg" data-raw={raw} data-est={est} data-over={ov}>本题答对预计伤害 ≈ {est}{ov > 0 && <b data-testid="q-dmg-phase">（{phaseCapText(est)}）</b>}{raw > est && <b data-testid="q-dmg-shield">（护盾挡掉 {raw - est}，没有护盾是 {raw}）</b>}<em className="q-dmg-sk" data-testid="q-dmg-sk">技能另算</em><span className="hint">（已含连击{hs ? '、押注' : ''}{bs.mode === 'j' ? '、挑战' : ''}、被动、护盾；技能触发时另外乘）</span><DmgSum d={info} detail={false} tid="q-sum" /></small>; })()}   {/* r15.3 学霸：和 resolveRound 同一套结算 */}
+          <div className="qtext" {...(__TEST_HOOKS__ && (window as unknown as { __zyTest?: boolean }).__zyTest ? { 'data-ans': cq.answer[0] } : {})}><Tex text={cq.question} /></div>
         </>}
         {asking && cq && cq.type === '多选' && (
           <div className="opts">
@@ -475,11 +640,8 @@ export function RoundBattle({ unit, cfg, c, kind, title, questions, extra, revie
         {phase === 'revive-ask' && (
           <div className="feedback bad"><h3>💫 血量归零</h3><p>复活挑战：最多 4 次机会答对 2 道题（本关的新题），回到 50% 血量（每关 1 次，不计回合）。</p>
             <div className="row gap16 fb-btns">
-              <button className="btn ghost" data-testid="revive-no" onClick={() => { setEnding(true); onEnd(result(bs)); }}>放弃</button>
-              <button className="btn" data-testid="revive-yes" onClick={() => { setRv({ list: (() => { const f = unseenOf([...pool.current, ...priorQs.current.filter(x => x.difficulty <= tierRef.current.tier), ...(reserve ?? []), ...(adj ?? []).flat()]).filter(x => !isMultiSel(x)).filter((x, i, arr) => arr.findIndex(y => y.key === x.key) === i && !chalKeys.current.has(x.key)).sort((a, b) => +revSet.has(a.key) - +revSet.has(b.key)).slice(0, REVIVE.tries);   /* r15.1 R15-2：复活题非复习优先 */ f.forEach(reveal);   /* r14 技术QA R13-2：按题号去重，不够 4 道才补本局错题 */
-                const capOk = (x: Question) => (repCount.current.get(x.key) ?? 0) < REPEAT_CAP - 1 && !chalKeys.current.has(x.key) && !isMultiSel(x);   /* r15：复活题重复也受「一局最多 2 次」限制，错题先 */
-                const w0 = [...stats.current.wrongQs, ...used.current].filter((x, i, arr) => arr.findIndex(y => y.key === x.key) === i && !f.some(y => y.key === x.key) && capOk(x));
-                const out = [...f, ...w0].slice(0, REVIVE.tries); out.filter(x => !f.includes(x)).forEach(x => repCount.current.set(x.key, (repCount.current.get(x.key) ?? 0) + 1)); return out; })(), i: 0, right: 0, tries: 0 })   /* r12：复活题也走本局去重（不再复用出过的题） */; setPhase('revive-q'); setInput(''); setMulti([]); setPicked(undefined); }}>挑战复活</button>
+              <button className="btn ghost" data-testid="revive-no" onClick={() => { void finish(bs, true); }}>放弃</button>
+              <button className="btn" data-testid="revive-yes" onClick={() => { setRv({ list: reviveCandidates(true), i: 0, right: 0, tries: 0 })   /* r12：复活题也走本局去重（不再复用出过的题） */; setPhase('revive-q'); setInput(''); setMulti([]); setPicked(undefined); }}>挑战复活</button>
             </div></div>
         )}
       </div>
@@ -508,8 +670,9 @@ const PASSIVE_MATH = (c: { major: string }) => c.major === '数学';
 /* r15.4.4 学霸：每个倍率都写来源，基础也写明「基础 18 × 轻击卡 ×0.8 × 押注 ×1.25 = 18」 */
 const fmtM = (m: number) => String(Math.round(m * 100) / 100);
 export function hurtNote(o: ROut) { const h = o.hurtInfo; if (!h || !h.parts.length || !o.taken) return '';
-  const prod = h.parts.reduce((a, [, m]) => a * m, 1);
-  return `（基础 ${h.base}${h.parts.map(([n, m]) => ` × ${n} ×${fmtM(m)}`).join('')}${prod > HURT_CAP + 1e-9 ? `，最多 ×${HURT_CAP}` : ''} = ${o.taken}）`; }
+  const atk = h.parts.filter(([n]) => n !== '护体'), gd = h.parts.filter(([n]) => n === '护体');
+  const prod = atk.reduce((a, [, m]) => a * m, 1);
+  return `（基础 ${h.base}${atk.map(([n, m]) => ` × ${n} ×${fmtM(m)}`).join('')}${prod > HURT_CAP + 1e-9 ? `，最多 ×${HURT_CAP}` : ''}${gd.map(([n, m]) => ` × ${n} ×${fmtM(m)}`).join('')} = ${o.taken}）`; }
 /** r15.4.4 学霸：加成到顶时逐项写来源「（加成：连击2 ×1.1 × 重击卡 ×1.6 × 押注 ×1.25 = ×2.20，已到上限，按 ×1.8 算）」 */
 export function capNote(o?: ROut) { const c = o?.capInfo; if (!c) return '';
   const ps = c.parts?.length ? `${c.parts.map(([n, m]) => `${n} ×${fmtM(m)}`).join(' × ')} = ` : '';

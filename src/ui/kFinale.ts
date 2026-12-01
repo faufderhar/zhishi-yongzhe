@@ -72,5 +72,5 @@ export function runKFinale(root: HTMLElement, voice: boolean) {
   const clock = kFinaleClock({ voice, fire: b => (b === 'b4' ? b4 : b5)() });
   const skip = () => { clock.finish(); list.forEach(a => { try { a.finish(); } catch { /* */ } }); root.dataset.beat = 'done'; };
   root.addEventListener('pointerdown', skip, { once: true, capture: true });
-  return { seg: clock.seg, skip, stop: () => { clock.stop(); root.removeEventListener('pointerdown', skip, { capture: true }); list.forEach(a => { try { a.finish(); } catch { /* */ } }); } };
+  return { seg: clock.seg, skip, stop: () => { clock.stop(); root.removeEventListener('pointerdown', skip, { capture: true }); list.forEach(a => { try { a.finish(); } catch { /* */ } }); if (mon) mon.style.transform = ''; on.forEach(s => { s.style.opacity = ''; }); layer?.querySelectorAll('.kfin-garland,.kfin-fly,.kfin-conf').forEach(el => el.remove()); } };
 }

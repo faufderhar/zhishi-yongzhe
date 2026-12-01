@@ -38,4 +38,13 @@ export const CONFETTI: Preset = P({ colors: ['#ffd54a', '#4da3ff', '#ff6b9a', '#
 /* 幼儿园：柔和、低饱和、无血腥/刺激 */
 export const SOFT_STARS: Preset = P({ colors: ['#ffe9a8', '#ffd1dc', '#cdebff', '#fff'], shapes: ['star', 'heart'], count: 18, speed: [60, 200], size: [12, 22], life: [0.7, 1.2], gravity: -30 });
 export const SOFT_CONFETTI: Preset = P({ colors: ['#ffe9a8', '#ffd1dc', '#cdebff', '#d5f0c4'], shapes: ['heart', 'star'], count: 40, speed: [100, 320], gravity: 140, life: [1.2, 2], size: [12, 22] });
+/* 回合机制专属护眼反馈粒子 */
+export const PERFECT_DODGE: Preset = P({ colors: ['#ffd54a', '#9fd0ff', '#fff'], shapes: ['star', 'spark'], count: 24, speed: [140, 360], size: [6, 15], life: [0.35, 0.7] });
+export const SHIELD_UP: Preset = P({ colors: ['#6ec6ff', '#bfe9ff', '#ffffff'], shapes: ['ring', 'dot'], count: 16, speed: [40, 140], size: [6, 14], life: [0.45, 0.85], gravity: -60, grow: 12 });
+export const SHIELD_BREAK: Preset = P({ colors: ['#7fd4ff', '#d9f2ff', '#ffffff'], shapes: ['shard', 'spark'], count: 24, speed: [160, 420], size: [7, 16], life: [0.35, 0.75], gravity: 240 });
+export const CHARGE_UP: Preset = P({ colors: ['#ff9f43', '#ffd166', '#fff3c4'], shapes: ['dot', 'spark'], count: 20, speed: [50, 150], size: [5, 13], life: [0.45, 0.8], gravity: -90 });
+export const CHARGE_BREAK: Preset = P({ colors: ['#ffd54a', '#ffffff', '#ff9f43'], shapes: ['bolt', 'spark'], count: 22, speed: [160, 440], size: [8, 18], life: [0.35, 0.7] });
+export const GUARD_BLOCK: Preset = P({ colors: ['#4dd0e1', '#b2ebf2', '#ffffff'], shapes: ['shard', 'ring'], count: 16, speed: [100, 260], size: [6, 14], life: [0.35, 0.65] });
+export const PHASE_BREAK: Preset = P({ colors: ['#b07cff', '#ff6b9a', '#ffd54a'], shapes: ['shard', 'star', 'ring'], count: 32, speed: [140, 440], size: [7, 18], life: [0.45, 0.9] });
+export const DOWNGRADE: Preset = P({ colors: ['#c5b3ff', '#9fa8da', '#e8eaf6'], shapes: ['glyph', 'dot'], glyphs: ['⬇', '💤'], count: 14, speed: [30, 110], size: [10, 18], life: [0.55, 1.0], gravity: 100 });
 export const signatureOf = (subject: string) => SIGNATURES[subject] ?? GENERIC;

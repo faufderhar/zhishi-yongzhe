@@ -22,14 +22,22 @@ def qualifying(qs, subject, unit, boss_only):
     return sum(1 for q in qs if q.get('subject') == subject and str(q.get('unit', '')).strip() == unit and q.get('id') not in boss_only)
 
 def main():
-    man = json.load(open(f'{W}/art/monsters/manifest.json', encoding='utf-8'))
+    with open(f'{W}/art/monsters/manifest.json', encoding='utf-8') as f:
+        man = json.load(f)
     todo_p = f'{W}/art/k2/todo.json'
-    todo = {b['id']: b for b in json.load(open(todo_p, encoding='utf-8'))['bosses']} if os.path.exists(todo_p) else None
-    out, errs, warns = {}, [], []
+    if os.path.exists(todo_p):
+        with open(todo_p, encoding='utf-8') as f:
+            todo = {b['id']: b for b in json.load(f)['bosses']}
+    else:
+        todo = None
+    out, errs, warns, copies = {}, [], [], []
     for g, (G, csv_name, bank_name) in GRADES.items():
-        rows = list(csv.DictReader(open(f'{W}/questions/{csv_name}', encoding='utf-8-sig')))
-        unit_of = {r['Boss名'].strip(): (r['科目'].strip(), r['小节 unit'].strip(), set(r.get('Boss专用题 id', '').split())) for r in rows}
-        bank = json.load(open(f'{W}/questions/{bank_name}', encoding='utf-8')); qs = bank['questions'] if isinstance(bank, dict) else bank
+        with open(f'{W}/questions/{csv_name}', encoding='utf-8-sig') as f:
+            rows = list(csv.DictReader(f))
+        unit_of = {r['Boss名'].strip(): (r['科目'].strip(), r['小节 unit'].strip(), set((r.get('Boss专用题 id') or '').split())) for r in rows}
+        with open(f'{W}/questions/{bank_name}', encoding='utf-8') as f:
+            bank = json.load(f)
+        qs = bank['questions'] if isinstance(bank, dict) else bank
         for m in man['monsters']:
             if str(m.get('grade', '')).lower() != g or m.get('level_kind') != 'boss': continue
             sub, topic = m.get(f'{g}_subject'), m.get(f'{g}_topic')
@@ -46,13 +54,13 @@ def main():
                 src = todo.get(m['id'], {}).get('source', '')
                 if f'{subj_cn} / {unit}' not in src: errs.append(f'{m["id"]}: todo 来源「{src[:60]}」和对照表 {subj_cn}/{unit} 不一致')
             dst = f'art/monsters/{g}_boss/anim/{m["id"]}'
-            if not DRY: os.makedirs(os.path.join(ROOT, 'public', dst), exist_ok=True)
             anims = {}
             for k in ('idle', 'attack', 'hit', 'defeat'):
                 a = m['anims'][k]
-                if not DRY:
-                    for f in (a['soft_json'], a['soft_sheet']): shutil.copyfile(os.path.join(W, f), os.path.join(ROOT, 'public', dst, os.path.basename(f)))
-                meta = json.load(open(os.path.join(W, a['json']), encoding='utf-8'))
+                for f in (a['soft_json'], a['soft_sheet']):
+                    copies.append((os.path.join(W, f), os.path.join(ROOT, 'public', dst, os.path.basename(f))))
+                with open(os.path.join(W, a['json']), encoding='utf-8') as jf:
+                    meta = json.load(jf)
                 anims[k] = {'json': os.path.basename(a['json'])[:-5], 'soft': os.path.basename(a['soft_json'])[:-5], 'hit_frame': meta.get('hit_frame')}
             cw, ch = m['cutout_size']
             out[m['id']] = {'name': m['name'], 'grade': G, 'level_kind': 'boss', 'k2_subject': sub, 'k2_topic': topic, 'subject': subj_cn, 'unit': unit,
@@ -63,7 +71,14 @@ def main():
     keys = [(v['grade'], v['subject'], v['unit']) for v in out.values()]
     if len(set(keys)) != len(keys): sys.exit('同一小节有两只 Boss')
     by = {G: sum(1 for v in out.values() if v['grade'] == G) for G in ('K2', 'K3')}
-    if not DRY: json.dump(out, open(OUT, 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+    if not DRY:
+        missing = [s for s, _ in copies if not os.path.exists(s)]
+        if missing: sys.exit('缺少序列帧文件：\n' + '\n'.join(missing))
+        for src_p, dst_p in copies:
+            os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+            shutil.copyfile(src_p, dst_p)
+        with open(OUT, 'w', encoding='utf-8') as f:
+            json.dump(out, f, ensure_ascii=False, indent=1)
     print(f'{len(out)} 只幼儿园 Boss（中班 {by["K2"]} / 大班 {by["K3"]}，跳过 {sum(1 for w in warns if w.startswith("WARN 跳过"))}）→ {"（--dry 不写）" if DRY else OUT}；宽（aspect>1.15）：', sorted(k for k, v in out.items() if v['aspect'] > 1.15))
 
 if __name__ == '__main__': main()

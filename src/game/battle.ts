@@ -59,8 +59,8 @@ export function resolveCorrect(prev: BattleState, ch: Character, action: Action,
     s.focus = Math.min(2, s.focus + 1);
   }
   if (intent === 'shield' && s.monsterHp > 0) s.monsterShield += s.shieldAmt;
-  if (passive.heal(ch) && subject === '语文') healed = Math.min(3, s.playerMax - s.playerHp);
-  s.playerHp = Math.max(0, Math.min(s.playerMax, s.playerHp - taken + healed));
+  s.playerHp = Math.max(0, s.playerHp - taken);
+  if (s.playerHp > 0 && passive.heal(ch) && subject === '语文') { healed = Math.min(3, s.playerMax - s.playerHp); s.playerHp = Math.min(s.playerMax, s.playerHp + healed); }
   s.log.push(`回合${s.turn + 1}: 答对·${action === 'attack' ? '攻击' : '闪避'} 造成${dealt} 受到${taken}`);
   endTurn(s);
   return [s, { dealt, taken, healed }];
@@ -71,7 +71,7 @@ export function resolveWrong(prev: BattleState, ch: Character): [BattleState, Tu
   const s = { ...prev, log: prev.log.slice() };
   const intent = intentOf(s.turn);
   const taken = intent === 'attack' ? s.monsterAtk : Math.round(s.monsterAtk * 0.5);
-  if (passive.comboGuard(ch) && !s.usedLexiPassive) s.usedLexiPassive = true; else s.combo = 0;
+  if (passive.comboGuard(ch) && !s.usedLexiPassive && s.combo > 0) s.usedLexiPassive = true; else s.combo = 0;
   if (intent === 'shield') s.monsterShield += s.shieldAmt;
   s.playerHp = Math.max(0, s.playerHp - taken);
   s.log.push(`回合${s.turn + 1}: 答错 受到${taken}`);

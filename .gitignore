@@ -7,3 +7,5 @@ offline/
 *.key
 .DS_Store
 dist-test
+__pycache__/
+*.pyc

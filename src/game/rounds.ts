@@ -37,8 +37,9 @@ export type { Electives };
 export const CORE_SUBJECTS = ['语文', '数学', '英语', '诗词'];
 export function bossWeak(grade: string | undefined, subject: string | undefined, el?: Electives | null): [string | undefined, string | undefined] | null {
   const g = Number(grade); if (!grade || !Number.isFinite(g) || g <= 10) return null;
-  if (isAllSubjects(el)) return [undefined, undefined];   // r16.1：「还没选科（全科）」/ 没选 → 两阶段都没有弱点
+  if (isAllSubjects(el)) return [undefined, undefined];   // r16.1：「还没选科（全科）」→ 两阶段都没有弱点
   const picked = [el?.first, ...(el?.second ?? [])].filter((x): x is string => !!x);
+  if (!picked.length) return [undefined, undefined];
   return [subject, [...picked, ...CORE_SUBJECTS].find(x => x !== subject)];
 }
 /** r17.1：命中 BOSS_PHASES_BY_GRADE 的年级，Boss 换成该年级的两阶段 HP（总 HP = 两段之和），弱点 / 攻击 / 回合上限不变 */
@@ -142,6 +143,13 @@ export function dmgInfo(s: RState, c: Character, i: RInput, skillM = 1, skillNam
 /** 无技能时的伤害（封顶后） */
 export function calcD(s: RState, c: Character, i: RInput) { const { outer, inner } = calcParts(s, c, i); return outer * Math.min(INNER_CAP, inner); }
 const r1 = (x: number) => Math.max(1, Math.round(x));
+function shiftPattern(s: RState, pat: MIntent[]) {
+  s.pattern = pat; s.mi = 0;
+  if (s.intentMod && s.intentMod !== 'idle' && pat.length) {
+    const nxt = pat[0];
+    s.intentMod = nxt === 'idle' ? null : downgrade(nxt);
+  }
+}
 /** 命中：护盾依次抵扣（多段时剩余护盾留给下一段）；pierce 不扣护盾、护盾不变 */
 function hit(s: RState, d: number, pierce = false, o?: ROut) {
   if (o?.phaseShift) return 0;   // 本击已打破第一阶段：同一次攻击的后续段不再结算
@@ -152,7 +160,7 @@ function hit(s: RState, d: number, pierce = false, o?: ROut) {
   // 高一 Boss 两阶段（策划裁定 7）：第二阶段从 phases[1].hp 开始，溢出不带入（Boss补测裁定_r17 §2）
   if (s.def.phases && phaseOf(s) === 0) { const floor = s.def.phases[1].hp; if (s.monsterHp - dealt <= floor) { dealt = s.monsterHp - floor; s.monsterHp = floor; if (o) o.phaseShift = true; s.shield = 0;
     // D14：Boss 怒了——换循环（从头开始），攻击 ×1.2
-    if (s.def.half) { s.pattern = s.def.half; s.mi = 0; }
+    if (s.def.half) shiftPattern(s, s.def.half);
     if (s.def.rage) { s.rage = true; if (o) o.rage = true; }
     return dealt; } }
   s.monsterHp = Math.max(0, s.monsterHp - dealt); return dealt;
@@ -180,7 +188,7 @@ export function resolveRound(prev: RState, c: Character, i: RInput, endTurn = tr
   o.skill = ok ? sk : null;
   const hurtMult = (...m: number[]) => Math.min(HURT_CAP, m.reduce((a, b) => a * b, 1));
   const guardMult = () => s.guard ? SKILL.guardHurt : 1;
-  const takeHurt = (base: number, ...m: number[]) => { const t = r1(base * hurtMult(...m, guardMult())); if (s.guard) { s.guard = false; o.guardUsed = true; } return t; };
+  const takeHurt = (base: number, ...m: number[]) => { const t = r1(base * hurtMult(...m) * guardMult()); if (s.guard) { s.guard = false; o.guardUsed = true; } return t; };
   if (s.side === 'P') {
     const card = CARDS[i.card ?? 'std'];
     if (ok) {
@@ -193,7 +201,7 @@ export function resolveRound(prev: RState, c: Character, i: RInput, endTurn = tr
       if (e === 'A2H') { for (let k = 0; k < 2; k++) { const d = hit(s, r1(outer * capM(SKILL.atk.A2H)), false, o); o.hits.push(d); o.dealt += d; } }
       else { const m = e === 'A14' ? SKILL.atk.A14 : e === 'A13P' ? SKILL.atk.A13P : e === 'A125C' ? SKILL.atk.A125C : 1; const d = hit(s, r1(outer * capM(m)), e === 'A13P', o); o.hits.push(d); o.dealt = d; }
       if (e !== 'A13P' && o.hits.length) s.shield = 0;   // 护盾挡完这一击（或多段）后清零，不叠加
-      if (e === 'A125C') s.combo++;                        // 连击 +1 在本次伤害计算之后
+      if (e === 'A125C' && (i.stepIndex ?? 0) === 0) s.combo++;   // 连击 +1 只在第 0 小问触发，避免多步题每小问重复 +1
       o.text = o.dealt ? (o.absorbed ? `⚔ 攻击命中！（怪物护盾挡掉 ${o.absorbed} 点）` : '⚔ 攻击命中！') : '⚔ 被护盾挡住了';   /* r15.4.1 学霸：写明护盾挡掉多少 */
     } else if (part) {   // 我方回合漏选：50% 伤害，不反击
       { const { inner } = calcParts(s, c, i); if (inner > INNER_CAP + 1e-9) { o.capped = true; o.capInfo = { raw: inner, used: INNER_CAP, parts: innerParts(s, i) }; } }
@@ -254,10 +262,11 @@ export function resolveRound(prev: RState, c: Character, i: RInput, endTurn = tr
   s.playerHp = Math.max(s.noDeath ? 1 : 0, s.playerHp - o.taken);
   // Boss 半血后换循环：从下一个意图开始（控制效果保留到新循环第一个意图）
   if (o.phaseShift) o.text += o.rage ? ' Boss 怒了！攻击变强，还换了招式' : ' 第一阶段被打破！进入第二阶段（满血 ' + s.monsterHp + '）';
-  if (s.def.half && !s.def.phases && s.pattern !== s.def.half && s.monsterHp < s.monsterMax / 2) { s.pattern = s.def.half; s.mi = 0; }
+  if (s.def.half && !s.def.phases && s.pattern !== s.def.half && s.monsterHp < s.monsterMax / 2) shiftPattern(s, s.def.half);
   if (endTurn || !ok) {
     s.turn++; s.sk = tickCd(s.sk); if (s.silenced) s.silenced--;
-    if (o.skill?.cd) s.sk = { ...s.sk, cd: { ...s.sk.cd, [o.skill.id]: o.skill.cd } };   // 本回合触发的冷却从下一回合起算
+    const trigSk = o.skill ?? i.forceSkill ?? null;
+    if (trigSk?.cd) s.sk = { ...s.sk, cd: { ...s.sk.cd, [trigSk.id]: trigSk.cd } };   // 本回合触发的冷却从下一回合起算
     if (s.monsterHp <= 0) s.over = 'win';
     else if (s.playerHp <= 0) s.over = 'lose';
     else if (s.turn >= s.cap) s.over = 'retreat';

@@ -5,9 +5,15 @@ export type ImgRef = { kind: 'shape'; shape: string; color: string; known: boole
 export function parseImage(v?: string): ImgRef {
   const s = (v ?? '').trim(); if (!s) return { kind: 'none' };
   const m = s.match(/^image:shape_([a-z]+)(?:\?color=([a-z]+))?$/i);
-  if (m) { const shape = m[1].toLowerCase(), c = (m[2] ?? 'gray').toLowerCase(); return { kind: 'shape', shape, color: COLORS[c] ?? COLORS.gray, known: (SHAPES as readonly string[]).includes(shape) && !!COLORS[c] }; }
+  if (m) { const shape = m[1].toLowerCase(), c = (m[2] ?? 'gray').toLowerCase(), knownCol = Object.hasOwn(COLORS, c); return { kind: 'shape', shape, color: knownCol ? COLORS[c] : COLORS.gray, known: (SHAPES as readonly string[]).includes(shape) && knownCol }; }
   if (/^image:/i.test(s)) return { kind: 'shape', shape: s, color: COLORS.gray, known: false };
-  return { kind: 'path', src: /^(https?:|data:|\/)/.test(s) ? s : './' + s.replace(/^\.\//, '') };
+  if (/^javascript:/i.test(s)) return { kind: 'none' };
+  if (/^data:/i.test(s)) {
+    return /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(s)
+      ? { kind: 'path', src: s }
+      : { kind: 'none' };
+  }
+  return { kind: 'path', src: /^(https?:|\/)/i.test(s) ? s : './' + s.replace(/^\.\//, '') };
 }
 /** SVG 路径（viewBox 0 0 100 100）；白色加深色描边 */
 export function shapeSvg(shape: string, fill: string): string {

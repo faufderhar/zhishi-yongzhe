@@ -32,7 +32,7 @@ export function cleanSkills(x: unknown) {
 }
 /* r15.4.1 技术QA P4：时间戳最多到「现在」（以前夹到 2100-01-01，1e308 → 仍是未来时间） */
 const tsMax = () => Date.now();
-export function cleanFlags(x: unknown) { if (!isObj(x)) return undefined; const out: Record<string, number> = {}; for (const [k, v] of Object.entries(x)) { const n = num(v, 0, tsMax()); if (n !== undefined) out[k] = n; } return out; }
+export function cleanFlags(x: unknown) { if (!isObj(x)) return undefined; const out: Record<string, number> = {}; for (const [k, v] of Object.entries(x)) { const n = num(v, 0, 1e6, true); if (n !== undefined) out[k] = n; } return out; }
 /** kv 一行：按键名清洗；返回 undefined 表示这一行丢掉 */
 export function cleanKv(k: string, v: unknown): unknown {
   if (k.startsWith('progress:')) return cleanProgress(v);
@@ -54,11 +54,17 @@ export function cleanKv(k: string, v: unknown): unknown {
 const LOCK_KEYS = [LK_PIN, LK_HINT, LK_REC, LK_CANCEL, LK_IMPORT]; const PIN_MARK_K = 'zy.pinEverSet';
 export const SNOOZE_MAX_MS = 30 * 864e5;   // 「该备份啦」稍后提醒：最多推迟 30 天（家长页点「稍后」是 7 天）
 const NET_SKEW_MS = 864e5;
+export function cleanHint(x: unknown): { q: string; a: string } | undefined {
+  if (!isObj(x) || typeof x.q !== 'string' || !x.q.trim() || typeof x.a !== 'string' || !x.a) return undefined;
+  return { q: x.q, a: x.a };
+}
 export function cleanSettings(x: unknown) {
-  if (!isObj(x)) return x; const o: R = { ...x }; const now = Date.now();
+  if (!isObj(x)) return undefined; const o: R = { ...x }; const now = Date.now();
   if ('volume' in o) { const v = num(o.volume, 0, 1); if (v === undefined) delete o.volume; else o.volume = v; }
   if ('pinResetDoneAt' in o) { const v = num(o.pinResetDoneAt, 0, now, true); if (v === undefined) delete o.pinResetDoneAt; else o.pinResetDoneAt = v; }
   if ('pinReset' in o) { const r = cleanPendingReset(o.pinReset); if (r === undefined) delete o.pinReset; else o.pinReset = r; }
+  if ('pinHint' in o) { const h = cleanHint(o.pinHint); if (h) o.pinHint = h; else delete o.pinHint; }
+  for (const k of ['pinHash', 'pinRec']) if (k in o && (typeof o[k] !== 'string' || !o[k])) delete o[k];
   return o;
 }
 /** 等待中的密码重设：requestedAt ≤ now；effectiveAt ∈ [requestedAt, now + 72 小时]（显示用；真正到期按 openTotal 等计时）；其余计时字段夹到合理范围 */
@@ -90,7 +96,7 @@ export function cleanRollup(x: unknown) {
 export const BACKUP_NUMERIC_FIELDS: [string, string][] = [
   ['progress:<档案>.stars.*', '0–3 整数'], ['progress:<档案>.plays.*.count', '0–999 整数'], ['progress:<档案>.xp', `0–${XP_MAX}`], ['progress:<档案>.masteredStars', `0–${MASTERED_MAX}`],
   ['usage:<档案>.<日期>.used / bonus / wrap', '0–86400 秒整数'], ['usage:<档案>.<日期>.wrapTail', '0–180 秒'], ['usage:<档案>.<日期>.spent', '0–86400 秒整数'], ['skills:<档案>.*.level', '1–5'], ['skills:<档案>.*.right / wrong', '0–1000'],
-  ['flags.*（时间戳）', '0–现在'], ['profiles[].limit.weekday / weekend', '5–240 分钟（0 = 旧版不限）'],
+  ['flags.*（标错次数）', '0–1000000 整数'], ['profiles[].limit.weekday / weekend', '5–240 分钟（0 = 旧版不限）'],
   ['zy.pinLock', 'remain 0–15 分钟（长锁 24 小时）；until 现在–现在+最长；seenAt ≤ 现在；fails 0–4；level 0–99'],
   ['zy.hintLock / zy.recLock / zy.cancelLock / zy.importLock', 'remain 0–24 小时；until 现在–现在+24 小时；其余同上'],
   ['backupSnoozeUntil', '0–现在+30 天'], ['lastBackupAt', '0–现在'],
@@ -106,10 +112,17 @@ export const LIMIT_MIN = 5, LIMIT_MAX = 240;
 export function cleanLimitMin(v: unknown): number | undefined { if (typeof v !== 'number' || !Number.isFinite(v)) return undefined; if (v === 0) return 0; return Math.min(LIMIT_MAX, Math.max(LIMIT_MIN, Math.round(v))); }
 export function cleanProfiles(x: unknown) {
   if (!Array.isArray(x)) return x;
-  return x.map(p => { if (!isObj(p) || !isObj(p.limit)) return p; const lim: R = {};
-    for (const k of ['weekday', 'weekend']) { const n = cleanLimitMin(p.limit[k]); if (n !== undefined) lim[k] = n; }
-    const { electives: el, ...rest } = p; const e = cleanElectives(el);   // r16.1：选科
-    return { ...rest, limit: lim, ...(e ? { electives: e } : {}) }; });
+  return x.map(p => { if (!isObj(p)) return p;
+    const { electives: el, limit: rawLim, pinHint: rawPh, pinVault: rawPv, ...rest } = p; const e = cleanElectives(el);   // r16.1：选科
+    const ph = cleanHint(rawPh);
+    let lim: R | undefined;
+    if (isObj(rawLim)) { lim = {}; for (const k of ['weekday', 'weekend']) { const n = cleanLimitMin(rawLim[k]); if (n !== undefined) lim[k] = n; } }
+    let pv: R | undefined;
+    if (isObj(rawPv) && typeof rawPv.pinHash === 'string' && rawPv.pinHash) {
+      const h = cleanHint(rawPv.pinHint);
+      pv = { pinHash: rawPv.pinHash, ...(h ? { pinHint: h } : {}), ...(typeof rawPv.recHash === 'string' && rawPv.recHash ? { recHash: rawPv.recHash } : {}) };
+    }
+    return { ...rest, ...(lim ? { limit: lim } : {}), ...(e ? { electives: e } : {}), ...(ph ? { pinHint: ph } : {}), ...(pv ? { pinVault: pv } : {}) }; });
 }
 export function cleanAnswer(v: unknown) { if (!isObj(v)) return undefined; const at = num(v.at, 0, tsMax(), true); return at === undefined ? undefined : { ...v, at, correct: v.correct === true }; }
 export function cleanWrong(v: unknown) {

@@ -33,7 +33,7 @@ let safeNow = false; export const setSafeScreen = (v: boolean) => { safeNow = v;
 export function safeReload(reason: string, screen?: string) { if (!safeNow || isInactive()) { logReload('blocked:' + reason, screen); return false; } logReload(reason, screen); location.reload(); return true; }
 /** r14：每次换页记心跳；正常离开（pagehide）记离开——下次启动时「重载但没有正常离开」= 页面崩溃/被系统杀掉，而不是有人刷新 */
 const BEAT = 'zy.beat', BYE = 'zy.bye';
-export const beat = (screen: string) => { try { localStorage.setItem(BEAT, JSON.stringify({ screen, at: Date.now() })); } catch { /* */ } };
+export const beat = (screen: string) => { if (isInactive()) return; try { localStorage.setItem(BEAT, JSON.stringify({ screen, at: Date.now() })); } catch { /* */ } };
 if (typeof window !== 'undefined') window.addEventListener('pagehide', () => { try { localStorage.setItem(BYE, String(Date.now())); } catch { /* */ } });
 /** r17.2.1：新 SW 接管计数。version.json 先发现新版时新 SW 可能还没装好——这时刷新，旧 SW 会用旧预缓存（旧题库）喂新页面。
     所以先等新 SW 接管（controllerchange），最多等 ms 毫秒，再刷新 */
@@ -60,16 +60,23 @@ export function makeUpdateTrigger(run: (why: string) => void, minGap = NUDGE_MIN
 }
 let healWaiting = false;
 let pending = false;
+let readyFn: ((sc?: string) => void) | null = null;
 export const updatePending = () => pending;
+export const getPendingUpdate = () => readyFn;
+let swStarted = false;
 export function setupSW() {
   if (!('serviceWorker' in navigator) || import.meta.env.DEV) return;
-  const had = !!navigator.serviceWorker.controller;
+  if (swStarted) return;
+  swStarted = true;
+  let had = !!navigator.serviceWorker.controller;
   let reg: ServiceWorkerRegistration | undefined;
   const check = () => { void reg?.update().catch(() => {}); };
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     ctlGen++;
+    if (!had) { had = true; return; }
     if (!had || healWaiting) return;   // r17.2.1：自愈那边正在等这次接管，它自己会刷新（不再弹第二个更新）   // 第一次安装接管，不算更新
-    pending = true; window.dispatchEvent(new CustomEvent(UPDATE_READY, { detail: (sc?: string) => { safeReload('controllerchange', sc); } }));
+    const fn = (sc?: string) => { safeReload('controllerchange', sc); };
+    pending = true; readyFn = fn; window.dispatchEvent(new CustomEvent(UPDATE_READY, { detail: fn }));
   });
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js', { scope: './', updateViaCache: 'none' }).then(r => {
@@ -92,7 +99,7 @@ export function setupSW() {
         try { check(); reg?.waiting?.postMessage({ type: 'SKIP_WAITING' }); const got = await waitForController(gen); return safeReload('version.json:' + v.build + (got ? '' : ':no-sw'), sc); }
         finally { healWaiting = false; }
       };
-      pending = true; window.dispatchEvent(new CustomEvent(UPDATE_READY, { detail: go }));
+      pending = true; readyFn = go; window.dispatchEvent(new CustomEvent(UPDATE_READY, { detail: go }));
     } catch { /* 离线 */ }
   };
   // r14 较真家长：选文件 / 弹键盘 / 系统对话框会让页面短暂隐藏——60 秒内回来不算「切回前台」，不触发更新检查

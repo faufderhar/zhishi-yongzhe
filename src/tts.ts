@@ -17,13 +17,20 @@ const activating = (e?: Event) => !e || e.type !== 'pointerdown' || (e as Pointe
 export function unlockAudio(e?: Event) {
   try {
     const AC = (window as any).AudioContext || (window as any).webkitAudioContext;
-    if (!sfxCtx && AC) sfxCtx = new AC();
-    if (sfxCtx && sfxCtx.state !== 'running') {
+    if ((!sfxCtx || sfxCtx.state === 'closed') && AC) sfxCtx = new AC();
+    if (sfxCtx && sfxCtx.state !== 'running' && sfxCtx.state !== 'closed') {
       void sfxCtx.resume().catch(() => {});
       const b = sfxCtx.createBuffer(1, 1, 22050), src = sfxCtx.createBufferSource(); src.buffer = b; src.connect(sfxCtx.destination); src.start(0);
     }
   } catch { /* */ }
-  if (synth && !warmed && activating(e)) { warmed = true; unlocked = true; try { pickVoice(); const u = new SpeechSynthesisUtterance(' '); u.volume = 0; synth.speak(u); } catch { /* */ } }
+  if (synth && !warmed && activating(e)) {
+    warmed = true; unlocked = true;
+    const seq0 = sysSeq;
+    queueMicrotask(() => {
+      if (sysSeq !== seq0 || recSpeaking || sysSpeaking) return;
+      try { pickVoice(); const u = new SpeechSynthesisUtterance(' '); u.volume = 0; synth.speak(u); } catch { /* */ }
+    });
+  }
 }
 if (typeof window !== 'undefined') for (const t of ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']) window.addEventListener(t, ev => { if (ev.isTrusted && (!sfxCtx || sfxCtx.state !== 'running' || !warmed)) unlockAudio(ev); }, { capture: true, passive: true });
 export const audioState = () => ({ ctx: sfxCtx?.state ?? 'none', warmed, unlocked, tts: ttsState, voices: synth?.getVoices().length ?? 0, zh: zhVoice?.lang ?? null });
@@ -35,21 +42,28 @@ let noVoiceTold = false;
 export const ttsSupported = () => !!synth;
 /** 家长页「音效」「朗读」开关 + 音量（技术QA P3-4） */
 export const audioPrefs = { sfx: true, tts: true, volume: 0.8 };
-export function setAudioPrefs(p: Partial<typeof audioPrefs>) { Object.assign(audioPrefs, p); }
+export function setAudioPrefs(p: Partial<typeof audioPrefs>) {
+  Object.assign(audioPrefs, p);
+  if (p.tts === false) {
+    recSeq++; stopRec(); sysSeq++; clearSysTimers(); synth?.cancel(); recSpeaking = false; sysSpeaking = false; sysUntil = 0; activeUtt = null; prioBusy = false; prioPending = null;
+    if (prioTimer !== undefined) { clearTimeout(prioTimer); prioTimer = undefined; }
+  }
+}
 /** 有可用中文语音才显示 🔊（voices 异步加载，未加载完时先当有） */
 /** 显示 🔊：系统朗读可能可用，或者有录音退路（点了没声音会出提示） */
 export const hasVoice = () => audioPrefs.tts;
 export const noZhVoice = () => !!synth && synth.getVoices().length > 0 && !zhVoice;
-if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { void sfxCtx?.resume().catch(() => {}); synth?.resume(); } });
+if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { if (sfxCtx && sfxCtx.state !== 'closed') void sfxCtx.resume().catch(() => {}); synth?.resume(); } });
 /** 把 emoji 去掉、符号读法友好化 */
 export function speakable(t: string) {
-  // 公式段（$…$，\$ 为字面美元符号）不朗读，其余照读（技术QA P3-5）
-  t = t.replace(/\\\$/g, '\u0000').replace(/\$[^$]*\$/g, ' ').replace(/\u0000/g, '美元');
+  // 公式段（$$…$$、$…$，\$ 为字面美元符号）不朗读，其余照读（技术QA P3-5）
+  t = t.replace(/\\\$/g, '\u0000').replace(/\$\$[\s\S]*?\$\$/g, ' ').replace(/\$[^$]*\$/g, ' ').replace(/\u0000/g, '美元');
   t = t.replace(/\p{Extended_Pictographic}|\uFE0F/gu, '').replace(/[_＿]{2,}/g, '空格').replace(/？/g, '？ ').trim();
   // r15.4.4：只有几何图形符号（▭ 等，U+25A0–25FF，不算 emoji）的选项和 🔺⚪ 一样不朗读（KC-028 选项「▭」）
   return /^[\u25A0-\u25FF\s]*$/.test(t) ? '' : t;
 }
-let speakingFlag = false;
+let recSpeaking = false;
+let sysSpeaking = false;
 /* r16.2：系统朗读「在读」只信到预计读完的时间（sysUntil）。没有输出设备时有的浏览器 speechSynthesis.speaking 一直是 true、onend 永远不来，
    以前 voiceBusy / isSpeaking 直接看 synth.speaking → 一直「在说话」（答题计时也一直停着）。 */
 let sysUntil = 0; let sysSeq = 0;
@@ -64,7 +78,7 @@ export const setKinderSpeech = (on: boolean) => { kinderSpeech = on; };
 export const sysRate = () => kinderSpeech ? SYS_RATE * K_VOICE_SPEED / K_VOICE_SPEED_OLD : SYS_RATE;
 let recPending = 0;   // playRecorded 还在查 manifest（还没开始播）
 /** 正在朗读（朗读时答题计时暂停，策划 r7） */
-export const isSpeaking = () => audioPrefs.tts && (speakingFlag || synthBusy()) && !(__TEST_HOOKS__ && typeof window !== 'undefined' && (window as unknown as { __zyTestNoTts?: boolean }).__zyTestNoTts);
+export const isSpeaking = () => audioPrefs.tts && (recSpeaking || sysSpeaking || synthBusy()) && !(__TEST_HOOKS__ && typeof window !== 'undefined' && (window as unknown as { __zyTestNoTts?: boolean }).__zyTestNoTts);
 /* r15.4 华为平板（华为浏览器 / 鸿蒙）：speechSynthesis 可能没有、没有中文语音、或 speak() 根本不开始。
    能力检测：没有 speechSynthesis → none；voiceschanged 后 / 2 秒后仍 0 个语音 → none；有语音但没有中文 → nozh；
    speak() 1.5 秒内没有 onstart → broken（本次会话不再用系统朗读）。
@@ -73,8 +87,8 @@ export const isSpeaking = () => audioPrefs.tts && (speakingFlag || synthBusy()) 
 export type TtsState = 'unknown' | 'ok' | 'none' | 'nozh' | 'broken';
 let ttsState: TtsState = !synth ? 'none' : 'unknown';
 export const ttsStatus = () => ttsState;
-if (synth) { const chk = () => { const n = synth.getVoices().length; if (n === 0) { if (ttsState === 'unknown') ttsState = 'none'; } else { pickVoice(); if (!zhVoice && (ttsState === 'unknown' || ttsState === 'none')) ttsState = 'nozh'; else if (zhVoice && ttsState === 'none') ttsState = 'unknown'; } };
-  synth.addEventListener?.('voiceschanged', () => { pickVoice(); if (synth.getVoices().length) { if (ttsState === 'none') ttsState = 'unknown'; chk(); } }); setTimeout(chk, 2000); }
+if (synth) { const chk = () => { const n = synth.getVoices().length; if (n === 0) { if (ttsState === 'unknown') ttsState = 'none'; } else { pickVoice(); if (!zhVoice && (ttsState === 'unknown' || ttsState === 'none')) ttsState = 'nozh'; else if (zhVoice && (ttsState === 'none' || ttsState === 'nozh')) ttsState = 'unknown'; } };
+  synth.addEventListener?.('voiceschanged', () => { pickVoice(); if (synth.getVoices().length) { if (ttsState === 'none' || ttsState === 'nozh') ttsState = 'unknown'; chk(); } }); setTimeout(chk, 2000); }
 /* 录音规格（音频设计）：mp3 单声道 24 kHz 40 kbps，放 public/voice/（CREDITS.md 写来源 / 授权），由 /workspace/tts/batch.py 生成。
    题干和每个选项是单独的文件（点选项单独听）。文件本身带 50 ms 头 / 150 ms 尾静音，所以播放器只补：题干 → 选项 200 ms，选项之间 100 ms；
    同一题干的中英文分段：batch.py 合成在一个文件里（中间 120 ms）；如果 manifest 给的是分段文件数组，播放器在分段之间插 120 ms。
@@ -84,14 +98,16 @@ if (synth) { const chk = () => { const n = synth.getVoices().length; if (n === 0
 interface VoiceMan { items?: Record<string, string | string[]>; meta?: Record<string, { duration?: number; text?: string } | undefined> }
 let voiceMan: Promise<VoiceMan> | null = null;
 const vbase = () => (typeof document !== 'undefined' ? (document.baseURI || '/') : '/').replace(/[^/]*$/, '');
-export function voiceManifest() { return voiceMan ??= (typeof fetch === 'undefined' ? Promise.resolve({}) : fetch(vbase() + 'voice/manifest.json').then(r => r.ok ? r.json() : {}).catch(() => ({}))).then(m => (m && typeof m === 'object' ? m : {}) as VoiceMan); }
+export function voiceManifest() { return voiceMan ??= (typeof fetch === 'undefined' ? Promise.resolve({}) : fetch(vbase() + 'voice/manifest.json').then(r => { if (!r.ok) { voiceMan = null; return {}; } return r.json(); }).catch(() => { voiceMan = null; return {}; })).then(m => (m && typeof m === 'object' ? m : {}) as VoiceMan); }
 export const VOICE_GAP_STEM_MS = 200, VOICE_GAP_OPT_MS = 100, VOICE_GAP_SEG_MS = 120;
 export const voiceKey = (id: string, part: 'stem' | `opt${number}`) => `${id}#${part}`;
 let recEl: HTMLAudioElement | null = null; let recSeq = 0; let recSrc: AudioBufferSourceNode | null = null;
+let activeUtt: SpeechSynthesisUtterance | null = null;
 /* r15.4：有已解锁的 AudioContext 时用 fetch + decodeAudioData 播（不发 Range 请求 → 整个 200 响应进 SW 缓存 zy-voice，离线也能播；
    停顿按毫秒准；和音效同一个已解锁的 context，不受 <audio> 自动播放限制）。没有 context 才退回 <audio>。 */
 const bufCache = new Map<string, Promise<AudioBuffer | null>>();
-const loadBuf = (url: string) => { const ctx = sfxCtx; if (!ctx || typeof fetch === 'undefined') return Promise.resolve(null); let p = bufCache.get(url); if (!p) { p = fetch(url).then(r => r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))).then(b => ctx.decodeAudioData(b)).then(d => { if (aLog) alog('decode', url, d.duration); return d; }).catch(() => { if (aLog) alog('decode-fail', url); bufCache.delete(url); return null; }); bufCache.set(url, p); if (bufCache.size > 60) bufCache.delete(bufCache.keys().next().value as string); } return p; };
+let bufCtx: AudioContext | null = null;
+const loadBuf = (url: string) => { const ctx = sfxCtx; if (!ctx || ctx.state === 'closed' || typeof fetch === 'undefined') return Promise.resolve(null); if (bufCtx !== ctx) { bufCache.clear(); bufCtx = ctx; } let p = bufCache.get(url); if (!p) { p = fetch(url).then(r => r.ok ? r.arrayBuffer() : Promise.reject(new Error(String(r.status)))).then(b => new Promise<AudioBuffer>((res, rej) => { const ret = ctx.decodeAudioData(b, res, rej); if (ret && typeof ret.catch === 'function') ret.catch(() => {}); })).then(d => { if (aLog) alog('decode', url, d.duration); return d; }).catch(() => { if (aLog) alog('decode-fail', url); bufCache.delete(url); return null; }); bufCache.set(url, p); if (bufCache.size > 60) bufCache.delete(bufCache.keys().next().value as string); } return p; };
 /* r16.2 小萌新（没有声卡 / 静音平板 / 蓝牙断开）：播放永远不能卡住流程。以前 <audio> 只等 ended / error，
    play() 一直 pending、没有输出设备、AudioContext 卡在 suspended 时这句永远「在播」，答对后要等到 8 / 10 秒的上限才出下一题。
    现在每段录音都有看门狗：VOICE_START_MS 内没开始播（没有 playing / currentTime 不走）→ 当作放不出来（false）；
@@ -101,10 +117,11 @@ type MediaLike = { play(): Promise<void> | void; pause(): void; duration?: numbe
   onplaying?: unknown; ondurationchange?: unknown; onended?: unknown; onerror?: unknown; onabort?: unknown };
 /** 放一段 <audio>（或同接口的对象）：ended → true；出错 / 被拒 / VOICE_START_MS 内没开始 → false；
     开始（playing 事件或 play() 兑现）后最多等「剩余片长 + VOICE_TAIL_MS」，片长未知按 VOICE_START_MS + VOICE_TAIL_MS */
-export function watchMedia(el: MediaLike, log?: (ev: string) => void): Promise<boolean> {
+export function watchMedia(el: MediaLike, log?: (ev: string) => void, onAbort?: (f: () => void) => void): Promise<boolean> {
   return new Promise<boolean>(res => {
     let over = false, began = false; let tStart: ReturnType<typeof setTimeout> | undefined, tEnd: ReturnType<typeof setTimeout> | undefined;
-    const fin = (v: boolean, ev: string) => { if (over) return; over = true; clearTimeout(tStart); clearTimeout(tEnd); if (!v) { try { el.pause(); } catch { /* */ } } log?.(ev); res(v); };
+    const fin = (v: boolean, ev: string) => { if (over) return; over = true; clearTimeout(tStart); clearTimeout(tEnd); el.onplaying = el.ondurationchange = el.onended = el.onerror = el.onabort = null; if (!v) { try { el.pause(); } catch { /* */ } } log?.(ev); res(v); };
+    onAbort?.(() => fin(false, 'el-abort'));
     const arm = () => { clearTimeout(tEnd); const d = el.duration; const left = typeof d === 'number' && Number.isFinite(d) && d > 0 ? Math.max(0, d - (el.currentTime || 0)) * 1000 / (el.playbackRate || 1) : VOICE_START_MS;
       tEnd = setTimeout(() => fin(true, 'el-timeout'), Math.min(VOICE_CAP_MS, left + VOICE_TAIL_MS)); };
     const begin = () => { if (over || began) return; began = true; clearTimeout(tStart); log?.('el-start'); arm(); };
@@ -119,27 +136,29 @@ export function watchMedia(el: MediaLike, log?: (ev: string) => void): Promise<b
 }
 /** 限时等一个 promise：超时返回 fallback（原 promise 照常继续，结果留给下次用） */
 export const within = <T,>(p: Promise<T>, ms: number, fallback: T): Promise<T> => new Promise<T>(res => { const t = setTimeout(() => res(fallback), ms); p.then(v => { clearTimeout(t); res(v); }, () => { clearTimeout(t); res(fallback); }); });
-const playEl = (url: string, my: number, onStart?: () => void) => { if (my !== recSeq) return Promise.resolve(false); const el = new Audio(url); recEl = el; el.volume = audioPrefs.volume; let st = false; return watchMedia(el, ev => { if (aLog) alog(ev, url); if (ev === 'el-start' && !st) { st = true; onStart?.(); } }); };
+let recAbort: (() => void) | null = null;
+const playEl = (url: string, my: number, onStart?: () => void) => { if (my !== recSeq) return Promise.resolve(false); const el = new Audio(url); recEl = el; el.volume = audioPrefs.volume; let st = false; return watchMedia(el, ev => { if (aLog) alog(ev, url); if (ev === 'el-start' && !st) { st = true; onStart?.(); } }, f => { recAbort = f; }).finally(() => { if (recEl === el) recEl = null; }); };
 const playOne = async (url: string, my: number, onStart?: () => void): Promise<boolean> => {
   if (my !== recSeq) return false;
   const ctx = sfxCtx; if (!ctx || ctx.state !== 'running') return playEl(url, my, onStart);
   const buf = await within(loadBuf(url), VOICE_START_MS, null); if (my !== recSeq) return false; if (!buf) return playEl(url, my, onStart);   // r16.2：取 / 解码卡住也不等
-  return playBuf(ctx, buf, src => { recSrc = src; onStart?.(); recLog?.push({ url, t: performance.now(), dur: buf.duration }); if (aLog) alog('start', url, buf.duration); }, ev => { if (aLog) alog(ev, url); });
+  return playBuf(ctx, buf, src => { recSrc = src; onStart?.(); recLog?.push({ url, t: performance.now(), dur: buf.duration }); if (aLog) alog('start', url, buf.duration); }, ev => { if (aLog) alog(ev, url); }, f => { recAbort = f; });
 };
 type CtxLike = { state: string; currentTime: number; destination: AudioNode; createBufferSource(): AudioBufferSourceNode; createGain(): GainNode };
 /** r16.2：在 AudioContext 上放一段：ended → true；最多等片长 + VOICE_TAIL_MS（收不到 ended 也走）；
     开始后 VOICE_START_MS 内 context 不在 running 或 currentTime 不走（没有输出设备 / 被挂起）→ false */
-export function playBuf(ctx: CtxLike, buf: { duration: number }, onStart?: (src: AudioBufferSourceNode) => void, log?: (ev: string) => void): Promise<boolean> {
+export function playBuf(ctx: CtxLike, buf: { duration: number }, onStart?: (src: AudioBufferSourceNode) => void, log?: (ev: string) => void, onAbort?: (f: () => void) => void): Promise<boolean> {
   return new Promise<boolean>(res => { const src = ctx.createBufferSource(), g = ctx.createGain(); g.gain.value = audioPrefs.volume; src.buffer = buf as AudioBuffer; src.connect(g).connect(ctx.destination);
     let over = false, tEnd: ReturnType<typeof setTimeout> | undefined, tChk: ReturnType<typeof setTimeout> | undefined; const fin = (v: boolean, ev: string) => { if (over) return; over = true; clearTimeout(tEnd); clearTimeout(tChk); if (!v) { try { src.stop(); } catch { /* */ } } if (recSrc === src) recSrc = null; log?.(ev); res(v); };
+    onAbort?.(() => fin(false, 'abort'));
     src.onended = () => fin(true, 'end');
     const ct0 = ctx.currentTime;
     try { src.start(); } catch { fin(false, 'start-fail'); return; }
     onStart?.(src);
-    tEnd = setTimeout(() => fin(true, 'timeout'), Math.min(VOICE_CAP_MS, buf.duration * 1000 + VOICE_TAIL_MS));
-    tChk = setTimeout(() => { if (ctx.state !== 'running' || ctx.currentTime - ct0 < 0.1) fin(false, 'stalled'); }, Math.min(VOICE_START_MS, buf.duration * 1000 + VOICE_TAIL_MS)); });
+    tEnd = setTimeout(() => { if (ctx.state !== 'running' || ctx.currentTime - ct0 < 0.05) fin(false, 'stalled'); else fin(true, 'timeout'); }, Math.min(VOICE_CAP_MS, buf.duration * 1000 + VOICE_TAIL_MS));
+    tChk = setTimeout(() => { if (ctx.state !== 'running' || ctx.currentTime - ct0 < 0.05) fin(false, 'stalled'); }, Math.min(VOICE_START_MS, Math.max(250, buf.duration * 1000))); });
 };
-const stopRec = () => { recEl?.pause(); try { recSrc?.stop(); } catch { /* */ } recSrc = null; };
+const stopRec = () => { const f = recAbort; recAbort = null; f?.(); recEl?.pause(); recEl = null; try { recSrc?.stop(); } catch { /* */ } recSrc = null; };
 /* 仅测试构建：记录每段录音开始的时间（r154-nosynth 量停顿） */
 /* 仅测试构建（r15.4.2 小萌新）：每段录音的 解码 / 开始 / 结束（带 manifest 键和 AudioContext 状态），<audio> 退路的开始 / 失败 */
 type ALog = { ev: string; key: string; url: string; t: number; state: string; dur?: number };
@@ -156,20 +175,22 @@ export const voiceTextStale = (key: string, meta: VoiceMan['meta']) => { const w
 function staleFilter(items: Record<string, string | string[]>, meta: VoiceMan['meta'], keys: string[]) {
   if (!keys.some(k => voiceTextStale(k, meta))) return items; const out = { ...items }; for (const k of keys) if (voiceTextStale(k, meta)) delete out[k]; return out; }
 /** 录音：按 manifest 键依次播放（键之间按规格插停顿）。一个都没有 → false */
-let recHad = false;
 /* r17：onSeg(i) = 第 i 个键（keys 里的序号）的录音开始播的那一刻（结算页动画按语音分段卡拍子）。被跳过的键（缺录音 / 文字过期）不回调。 */
-export async function playRecorded(keys: string[], strict = false, onSeg?: (i: number) => void): Promise<boolean> {
-  recPending++; let it: Record<string, string | string[]>; try { const m = await within(voiceManifest(), VOICE_START_MS, {} as VoiceMan); it = staleFilter(m.items ?? {}, m.meta, keys); } finally { recPending--; }   // r16.2：清单取不到也不等
+export async function playRecorded(keys: string[], strict = false, onSeg?: (i: number) => void, onHad?: () => void): Promise<boolean> {
+  const my = ++recSeq;
+  stopRec(); recSpeaking = false;
+  recPending++; let it: Record<string, string | string[]>; try { const m = await within(voiceManifest(), VOICE_START_MS, {} as VoiceMan); if (my !== recSeq) return true; it = staleFilter(m.items ?? {}, m.meta, keys); } finally { recPending--; }   // r16.2：清单取不到也不等
   if (strict && keys.some(k => !it[k])) return false;   // 拼接的句子：缺一段就不用录音（不读半句）
   const steps: { url: string; gap: number; seg: number }[] = []; let prevKey = '';
   for (const [ki, k] of keys.entries()) { const v = it[k]; const fs = (Array.isArray(v) ? v : v ? [v] : []).filter(f => typeof f === 'string' && f); if (!fs.length) continue;
     fs.forEach(f => { if (aLog) urlKey.set(vbase() + 'voice/' + f, k); }); fs.forEach((f, i) => steps.push({ url: vbase() + 'voice/' + f, gap: i ? VOICE_GAP_SEG_MS : !steps.length ? 0 : prevKey.endsWith('#stem') ? VOICE_GAP_STEM_MS : VOICE_GAP_OPT_MS, seg: i ? -1 : ki })); prevKey = k; }
-  if (!steps.length) return false;
-  recHad = true;   // r15.4.2：有录音只是没放出来（多半是还没下载、又断网）→ 提示「联网后自动补全」而不是「安装语音引擎」
-  const my = ++recSeq; stopRec(); speakingFlag = true;
+  if (!steps.length || my !== recSeq) return my !== recSeq;
+  onHad?.();   // r15.4.2：有录音只是没放出来（多半是还没下载、又断网）→ 提示「联网后自动补全」而不是「安装语音引擎」
+  sysSeq++; clearSysTimers(); synth?.cancel(); sysSpeaking = false; sysUntil = 0; activeUtt = null;
+  stopRec(); recSpeaking = true;
   steps.forEach(st => { void loadBuf(st.url); });   // 先并行取 / 解码，后面按顺序播
   try { for (let i = 0; i < steps.length; i++) { if (steps[i].gap) await new Promise(r => setTimeout(r, steps[i].gap)); if (my !== recSeq) return true; const ok = await playOne(steps[i].url, my, steps[i].seg >= 0 && onSeg ? (() => { const sg = steps[i].seg; return () => onSeg(sg); })() : undefined); if (my !== recSeq) return true; /* 被下一句打断不算失败 */ if (!ok && i === 0) return false; } return true; }
-  finally { if (my === recSeq) speakingFlag = false; }
+  finally { if (my === recSeq) recSpeaking = false; }
 }
 /** 共用提示语：文字 → 提示语 id（ui/voicePrompts 登记）；speak() 用文字查录音 */
 let promptIds: Record<string, string> = {};
@@ -191,7 +212,11 @@ const canSystem = (lang: string) => testPlain() ? !!synth : !!synth && ttsState 
 /* r15.4.2 小萌新：重要提示（小班收尾「时间到啦，打完这关就休息哦」）用 prio：它播的时候，别的朗读（答对表扬、下一题题干）不打断它，
    而是等它播完再播最后那一句。以前孩子在横条出现的同时点了答案，表扬 / 下一题题干会把收尾提示切掉（录音 recSeq / 系统朗读 cancel）。 */
 let prioBusy = false; let prioPending: (() => void) | null = null; let prioSeq = 0;
-const prioDone = (my: number) => { if (my !== prioSeq || !prioBusy) return; prioBusy = false; const f = prioPending; prioPending = null; f?.(); };
+let prioTimer: ReturnType<typeof setTimeout> | undefined;
+const sysTimers = new Set<ReturnType<typeof setTimeout>>();
+const addSysTimer = (fn: () => void, ms: number) => { const id = setTimeout(() => { sysTimers.delete(id); fn(); }, ms); sysTimers.add(id); return id; };
+const clearSysTimers = () => { for (const id of sysTimers) clearTimeout(id); sysTimers.clear(); };
+const prioDone = (my: number) => { if (my !== prioSeq || !prioBusy) return; prioBusy = false; if (prioTimer !== undefined) { clearTimeout(prioTimer); prioTimer = undefined; } const f = prioPending; prioPending = null; f?.(); };
 export const prioState = () => ({ busy: prioBusy, pending: !!prioPending });
 /** 朗读。o.id = 题号（有录音时用录音兜底）；o.prio = 重要提示，播完前别的朗读排队（只留最后一句） */
 /** r17：o.onSeg(i) = 第 i 段开始读（录音：keys[i] 那段开始播；系统朗读没有逐段事件 → 开始读时回调 0，后面的段按 o.segTexts 的字数估算时间回调）。
@@ -200,35 +225,41 @@ export const segOffsets = (segTexts: string[], rate: number) => { const out: num
 export function speak(text: string, lang = 'zh-CN', o: { id?: string; keys?: string[]; alt?: string[] /* keys 缺段时改放这几段 */; prio?: boolean; onSeg?: (i: number) => void; segTexts?: string[] } = {}) {
   if (!audioPrefs.tts) return;
   if (prioBusy && !o.prio) { prioPending = () => speak(text, lang, o); return; }
-  const myPrio = o.prio ? ++prioSeq : 0; if (o.prio) { prioBusy = true; prioPending = null; setTimeout(() => prioDone(myPrio), 8000); }   // 兜底：最多挡 8 秒
+  const myPrio = o.prio ? ++prioSeq : 0; if (o.prio) { prioBusy = true; prioPending = null; if (prioTimer !== undefined) clearTimeout(prioTimer); prioTimer = setTimeout(() => prioDone(myPrio), 8000); }   // 兜底：最多挡 8 秒
   const endPrio = () => { if (myPrio) prioDone(myPrio); };
-  const fallback = () => { recHad = false; void (o.alt ? playRecorded(keysFor(text, o), true, o.onSeg).then(ok => ok || playRecorded(o.alt!)) : playRecorded(keysFor(text, o), !o.keys && !o.id, o.onSeg)).then(ok => { endPrio(); if (!ok && __TEST_HOOKS__ && typeof window !== 'undefined') ((window as unknown as { __zyMissLog?: string[] }).__zyMissLog ??= []).push(text); if (!ok) notify(recHad ? 'missing' : ttsState === 'nozh' ? 'novoice' : 'unavailable'); }); };
+  const fallback = () => { let recHad = false; const markHad = () => { recHad = true; }; const seqAtStart = recSeq + 1; void (o.alt ? playRecorded(keysFor(text, o), true, o.onSeg, markHad).then(ok => ok || (recSeq === seqAtStart && playRecorded(o.alt!, false, undefined, markHad))) : playRecorded(keysFor(text, o), !o.keys && !o.id, o.onSeg, markHad)).then(ok => { endPrio(); if (!ok && __TEST_HOOKS__ && typeof window !== 'undefined') ((window as unknown as { __zyMissLog?: string[] }).__zyMissLog ??= []).push(text); if (!ok) notify(recHad ? 'missing' : ttsState === 'nozh' ? 'novoice' : 'unavailable'); }); };
+  const sp = speakable(text);
+  if (!sp) { if (o.keys || o.id) fallback(); else endPrio(); return; }
   if (!canSystem(lang)) { fallback(); return; }
+  recSeq++; stopRec(); recSpeaking = false;
+  clearSysTimers();
   synth!.cancel();
-  const u = new SpeechSynthesisUtterance(speakable(text));
+  const u = new SpeechSynthesisUtterance(sp);
   u.lang = /^en/.test(lang) ? 'en-US' : 'zh-CN';
   if (u.lang === 'zh-CN' && zhVoice) u.voice = zhVoice;
   u.rate = sysRate(); u.pitch = 1.1; u.volume = audioPrefs.volume;
   if (!testPlain() && u.lang === 'zh-CN' && !zhVoice && synth!.getVoices().length > 0 && !noVoiceTold) { noVoiceTold = true; notify('novoice'); }
   let started = false; const mySys = ++sysSeq;
-  speakingFlag = true; const done = () => { if (mySys !== sysSeq) return; speakingFlag = false; sysUntil = 0; };
+  activeUtt = u;
+  sysSpeaking = true; const done = () => { if (mySys !== sysSeq) return; clearSysTimers(); sysSpeaking = false; sysUntil = 0; if (activeUtt === u) activeUtt = null; };
   const est = sysEstimateMs(u.text, u.rate);
-  u.onstart = () => { started = true; ttsState = 'ok'; if (mySys !== sysSeq) return; speakingFlag = true; sysUntil = performance.now() + est;
-    if (o.onSeg) segOffsets(o.segTexts ?? [text], u.rate).forEach((ms, i) => { if (!ms) o.onSeg!(i); else setTimeout(() => { if (mySys === sysSeq) o.onSeg!(i); }, ms); });
-    setTimeout(() => { if (speakingFlag) { done(); endPrio(); } }, est); };   // r16.2：开始了但 onend 一直不来 → 按预计时长结束
-  u.onend = () => { done(); endPrio(); }; u.onerror = (ev: SpeechSynthesisErrorEvent) => { done(); if (ev?.error === 'not-allowed') { notify('blocked'); endPrio(); } else if (!started && ev?.error !== 'interrupted' && ev?.error !== 'canceled') fallback(); else endPrio(); };
-  synth!.speak(u);
+  u.onstart = () => { started = true; ttsState = 'ok'; if (mySys !== sysSeq) return; sysSpeaking = true; sysUntil = performance.now() + est;
+    if (o.onSeg) segOffsets(o.segTexts ?? [text], u.rate).forEach((ms, i) => { if (!ms) o.onSeg!(i); else addSysTimer(() => { if (mySys === sysSeq) o.onSeg!(i); }, ms); });
+    addSysTimer(() => { if (sysSpeaking && mySys === sysSeq) { done(); endPrio(); } }, est); };   // r16.2：开始了但 onend 一直不来 → 按预计时长结束
+  u.onend = () => { done(); endPrio(); };
+  u.onerror = (ev: SpeechSynthesisErrorEvent) => { if (mySys !== sysSeq) return; done(); if (ev?.error === 'not-allowed') { notify('blocked'); endPrio(); } else if (!started && ev?.error !== 'interrupted' && ev?.error !== 'canceled') fallback(); else endPrio(); };
+  try { synth!.speak(u); } catch { done(); fallback(); return; }
   // iOS Safari 偶发卡住：resume 兜底
-  setTimeout(() => synth!.resume(), 250);
+  addSysTimer(() => synth!.resume(), 250);
   // 1.5 秒还没开始：系统朗读不可用（华为浏览器等），本次会话改用录音 / 提示
-  if (!testPlain()) setTimeout(() => { if (started || mySys !== sysSeq) return;
-    if (ttsState !== 'ok' && speakingFlag && document.visibilityState === 'visible' && warmed) { ttsState = 'broken'; synth!.cancel(); done(); fallback(); }
-    else if (speakingFlag) { done(); endPrio(); } }, 1500);   // r16.2：没开始（还没手势 / 在后台 / 以前好过这次不响）→ 不再一直算「在说话」
+  if (!testPlain()) addSysTimer(() => { if (started || mySys !== sysSeq) return;
+    if (ttsState !== 'ok' && sysSpeaking && document.visibilityState === 'visible' && warmed) { ttsState = 'broken'; synth!.cancel(); done(); fallback(); }
+    else if (sysSpeaking) { done(); endPrio(); } }, 1500);   // r16.2：没开始（还没手势 / 在后台 / 以前好过这次不响）→ 不再一直算「在说话」
 }
 /* r15.4.4：自动跳转 / 自动收起（收尾横条、时间到、睡着的小怪兽、结算、新手引导、未解锁提示……）等这句读完再走。
    录音 1.2 倍速比以前长，固定毫秒会把话切掉。voiceBusy：录音在播 / 在取、系统朗读在读、重要提示（prio）在挡。
    测试里换成记录函数的假 speechSynthesis 不会结束，不算（testPlain）。 */
-export const voiceBusy = () => audioPrefs.tts && !testPlain() && (speakingFlag || recPending > 0 || prioBusy || synthBusy());
+export const voiceBusy = () => audioPrefs.tts && !testPlain() && (recSpeaking || sysSpeaking || recPending > 0 || prioBusy || synthBusy());
 /** 至少等 minMs；之后这句读完（再留 tailMs）就走；最多等 maxMs（系统朗读不报结束、录音卡住时也照样走） */
 export function afterVoice(minMs: number, maxMs: number, tailMs = 250): Promise<void> {
   const t0 = performance.now();
@@ -244,30 +275,34 @@ export function afterVoiceThen(minMs: number, maxMs: number, f: () => void) { le
 /* r16.3 总管方案 A：这句话大概要读多久（毫秒），给「答对后等多久」算上限用（技能名不能被下一题切掉）。
    会走系统朗读 → 按字数估（sysEstimateMs，含 1.5 s 余量）；走录音 → manifest 里每段的片长 + 段间停顿；查不到片长的段按字数估整句。 */
 export async function speechMs(text: string, lang = 'zh-CN', o: { id?: string; keys?: string[] } = {}): Promise<number> {
-  if (!audioPrefs.tts || !speakable(text)) return 0;
-  const est = () => sysEstimateMs(speakable(text), sysRate());
-  if (canSystem(lang)) return est();
+  if (!audioPrefs.tts) return 0;
+  const sp = speakable(text);
+  if (!sp && !o.keys?.length && !o.id) return 0;
+  const est = () => sysEstimateMs(sp || text, sysRate());
+  if (sp && canSystem(lang)) return est();
   const keys = keysFor(text, o); if (!keys.length) return 0;
   const m = await within(voiceManifest(), VOICE_START_MS, {} as VoiceMan); let ms = 0, n = 0;
   for (const k of keys) { if (!m.items?.[k]) continue; const d = m.meta?.[k]?.duration; if (typeof d !== 'number' || !(d > 0)) return est();
     ms += d * 1000 + (n ? VOICE_GAP_OPT_MS : 0); n++; }
   return Math.round(ms);
 }
-export const audioCtx = () => { if (sfxCtx && sfxCtx.state === 'suspended') void sfxCtx.resume().catch(() => {}); return sfxCtx; };
+export const audioCtx = () => { if (sfxCtx && sfxCtx.state === 'closed') unlockAudio(); else if (sfxCtx && sfxCtx.state !== 'running') void sfxCtx.resume().catch(() => {}); return sfxCtx; };
 /** 小班答错：柔和的「咚」（不用刺耳锯齿波） */
 export function softDong() {
-  if (!audioCtx() || !sfxCtx || !audioPrefs.sfx) return;
-  const o = sfxCtx.createOscillator(), g = sfxCtx.createGain();
-  o.frequency.setValueAtTime(330, sfxCtx.currentTime); o.frequency.exponentialRampToValueAtTime(220, sfxCtx.currentTime + 0.3); o.type = 'sine';
-  g.gain.setValueAtTime(0.1 * audioPrefs.volume, sfxCtx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, sfxCtx.currentTime + 0.35);
-  o.connect(g).connect(sfxCtx.destination); o.start(); o.stop(sfxCtx.currentTime + 0.35);
+  const c = audioCtx();
+  if (!c || c.state !== 'running' || !audioPrefs.sfx || audioPrefs.volume <= 0) return;
+  const o = c.createOscillator(), g = c.createGain();
+  o.frequency.setValueAtTime(330, c.currentTime); o.frequency.exponentialRampToValueAtTime(220, c.currentTime + 0.3); o.type = 'sine';
+  g.gain.setValueAtTime(0.1 * audioPrefs.volume, c.currentTime); g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + 0.35);
+  o.connect(g).connect(c.destination); o.start(); o.stop(c.currentTime + 0.35);
 }
 export function beep(good: boolean) {
-  if (!audioCtx() || !sfxCtx || !audioPrefs.sfx) return;
-  const o = sfxCtx.createOscillator(), g = sfxCtx.createGain();
+  const c = audioCtx();
+  if (!c || c.state !== 'running' || !audioPrefs.sfx || audioPrefs.volume <= 0) return;
+  const o = c.createOscillator(), g = c.createGain();
   o.frequency.value = good ? 880 : 220; o.type = good ? 'triangle' : 'sawtooth';
-  g.gain.setValueAtTime(0.08 * audioPrefs.volume, sfxCtx.currentTime); g.gain.exponentialRampToValueAtTime(0.001, sfxCtx.currentTime + 0.25);
-  o.connect(g).connect(sfxCtx.destination); o.start(); o.stop(sfxCtx.currentTime + 0.25);
+  g.gain.setValueAtTime(0.08 * audioPrefs.volume, c.currentTime); g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + 0.25);
+  o.connect(g).connect(c.destination); o.start(); o.stop(c.currentTime + 0.25);
 }
 
 /* 仅测试构建：r154-nosynth 用来读音频状态、直接触发朗读 */

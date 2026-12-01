@@ -37,3 +37,14 @@ export const passive = {
 /** 新科目没有专属角色：按亲缘归到某位角色的招牌技能（演出用，数值加成仍只看 major） */
 export const SUBJECT_AFFINITY: Record<string, string> = { 道德与法治: '语文', 政治: '语文', 历史: '语文', 生物: '化学', 科学: '化学', 地理: '英语', 物理: '数学' };
 export const isSignature = (subject: string, major: string) => subject === major || SUBJECT_AFFINITY[subject] === major;
+
+/** 统一可玩角色池（仅保留小狗救援队 5 位角色，去除重复的科幻立绘角色） */
+export const PLAYABLE_CHARS: Character[] = PUPS;
+/** 将角色 id 解析为当前可玩角色；若旧存档曾选过 SCIFI 角色，自动映射到同主修的小狗角色 */
+export function resolvePlayableChar(id?: string): Character | undefined {
+  if (!id) return undefined;
+  const direct = PLAYABLE_CHARS.find(c => c.id === id);
+  if (direct) return direct;
+  const legacy = SCIFI.find(c => c.id === id);
+  return legacy ? PLAYABLE_CHARS.find(c => c.major === legacy.major) : undefined;
+}

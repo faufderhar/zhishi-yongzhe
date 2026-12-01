@@ -130,8 +130,8 @@ if (on('restore')) {
   await pg.click('[data-testid=ptab-backup]'); await w(300);
   const [fc] = await Promise.all([pg.waitForEvent('filechooser'), pg.click('text=从备份恢复')]); await fc.setFiles('/workspace/zhishi/backup_test.json'); await w(500);
   ok(await pg.isDisabled('[data-testid=merge-go]'), '没输入现在的密码：「合并」不可选');
-  await pg.fill('[data-testid=restore-pin]', '1111'); await w(400); ok(await pg.isDisabled('[data-testid=merge-go]'), '密码不对：「合并」不可选');
-  await pg.fill('[data-testid=restore-pin]', '2468'); await w(600); ok(await pg.isEnabled('[data-testid=merge-go]'), '现在的密码正确：「合并」可选');
+  await pg.fill('[data-testid=restore-pin]', '1111'); await pg.click('[data-testid=merge-go]'); await w(400); ok(!(await pg.isVisible('[data-testid=merge-summary]')), '密码不对：不打开合并预览');
+  await pg.fill('[data-testid=restore-pin]', '2468'); ok(await pg.isEnabled('[data-testid=merge-go]'), '现在的密码输入满 4 位：「合并」可选');
   await pg.click('[data-testid=merge-go]'); await w(600); const sum = await pg.textContent('[data-testid=merge-summary]').catch(() => '');
   ok(/新增孩子档案 \d+ 个 · 更新关卡星星 \d+ 关/.test(sum), `合并前显示预览：${sum.slice(0, 60)}`);
   await pg.click('[data-testid=merge-confirm]'); await w(3000);

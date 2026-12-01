@@ -1,4 +1,4 @@
-import { qRev, type Question } from './questions';
+import { judge, qRev, type Question } from './questions';
 import { REV_CHANGED_SINCE_R16 } from './revChanged';
 /* 错题本盒子法（GDD §7.3）：1 号盒→第 2 天；2 号盒→3 天后；3 号盒→7 天后；3 号盒答对→已掌握 */
 export interface WrongEntry {
@@ -16,7 +16,7 @@ export function onWrong(prev: WrongEntry | undefined, base: { profileId: string;
 }
 /** 复习答对：盒子 +1；3 号盒答对 → null（已掌握，移出错题本，+1 星） */
 export function onReviewRight(e: WrongEntry, today = dayStr(), now = Date.now()): WrongEntry | null {
-  if (e.box === 3) return null;
+  if (e.box >= 3) return null;
   const box = (e.box + 1) as 2 | 3;
   return { ...e, box, due: addDays(today, INTERVAL[box]), updatedAt: now };
 }
@@ -29,5 +29,5 @@ export function wrongStale(e: Pick<WrongEntry, 'rev' | 'lastAnswer'>, q: Questio
   if (!e.lastAnswer) return false;
   if (REV_CHANGED_SINCE_R16.has(q.id)) return true;   // r16.2：已知改过题面的题，旧记录（没有 rev）不再猜
   const a = e.lastAnswer.trim();
-  return q.type === '填空' ? q.answer.some(x => x.trim() === a) : [...a].sort().join('') === [...q.answer].sort().join('');
+  return judge(q, a) === 'full';
 }

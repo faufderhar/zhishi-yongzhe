@@ -45,5 +45,5 @@ export function computeVisibility(qs: Question[]): Visibility {
 /** 这道题所在的「年级 + 科目 + 册别」是否藏起来（家长导入的新科目 / 新册别不在内置题里 → 不受自动规则影响，只受 FORCE_HIDDEN） */
 export const isHiddenBy = (vis: Visibility, q: { grade: GradeKey; subject: string; volume: string }) => {
   const f = FORCE_HIDDEN[q.grade] ?? [];
-  return vis.hiddenSubj.has(`${q.grade}|${q.subject}`) || vis.hiddenVol.has(vk(q.grade, q.subject, q.volume)) || f.includes(q.subject) || f.includes(`${q.subject}|${q.volume}`);
+  return vis.hiddenVol.has(vk(q.grade, q.subject, q.volume)) || f.includes(q.subject) || f.includes(`${q.subject}|${q.volume}`);
 };

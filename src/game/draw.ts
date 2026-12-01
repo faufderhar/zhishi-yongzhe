@@ -12,7 +12,11 @@ export interface DrawOpts<T> { pred: (x: T) => boolean; curated: Set<string>; se
   /* r17.1 学霸 r17-8 R1：普通题难度上限（默认 tierCap(tier.base)）。只有挑战题 / 重击卡（pickHarder / anyHarder，不走这里）能超过 */
   cap?: number
   /* r17.1 学霸 r17-9 R3 / R4：Boss 取题——按档降级（同档 没见过 → 以前答错 → 见过，再降一档…），fresh3Left = 本局还能用的「没见过的难度 ≥3」配额 */
-  boss?: BossOpt }
+  boss?: BossOpt
+  /** 为 true 时即使回退也不放宽 pred */
+  strictPred?: boolean
+  /** 为 true 时不从 used 重复抽题（交由调用方 refill/retreat） */
+  noRepeat?: boolean }
 type Q = { key: string; question: string; difficulty: number; usage?: string };
 /** wrong = 本档案以前答错的题；fresh3Left = 本局还能用的「没见过的难度 ≥3」配额（R4） */
 export interface BossOpt { wrong: Set<string>; fresh3Left: number }
@@ -40,11 +44,19 @@ export function drawNext<T extends Q>(unused: T[], used: T[], o: DrawOpts<T>): {
     /* r17.1 R1：普通题先只在 ≤ cap 的题里挑；≤ cap 的都出过了才取更难的（over = true，题头才说「都出过了」）。
        必出的多选（force）不受上限限制，否则多选保底会被挤掉 */
     const capped = allowed.filter(x => x.difficulty <= cap || (!!o.force && o.force(x) && !allowed.some(y => o.force!(y) && y.difficulty <= cap)));
-    const r = (capped.length ? byHist(capped) : undefined) ?? byHist(allowed) ?? pickByTier(hist(allowed), o.tier, true) ?? pickByTier(hist(fresh0), o.tier, true);   // 多选规则 / 对方回合限制挑不出时，仍先用没出过的题
-    if (r) return { q: r, repeat: false, over: r.difficulty > Math.max(cap, o.tier.tier) || (r.difficulty > o.tier.tier && !capped.some(x => x.difficulty <= o.tier.tier)) };
+    const r = (capped.length ? byHist(capped) : undefined) ?? byHist(allowed) ?? (o.strictPred ? undefined : byHist(fresh0)) ?? pickByTier(hist(allowed), o.tier, true) ?? (o.strictPred ? undefined : pickByTier(hist(fresh0), o.tier, true));   // 多选规则 / 对方回合限制挑不出时，仍先用没出过的题
+    const hasLow = !!o.multi(capped.filter(x => x.difficulty <= o.tier.tier), ys => ys[0]);
+    if (r) return { q: r, repeat: false, over: r.difficulty > Math.max(cap, o.tier.tier) || (r.difficulty > o.tier.tier && !hasLow) };
   }
-  // 本关题池全部出过：才重复（错题、较早出的优先由调用方排序）
-  const rep = used.filter(o.pred); return { q: pickByTier(rep.length ? rep : used, o.tier, true), repeat: true };
+  // 本关题池全部出过：才重复（错题、较早出的优先由调用方排序），优先仍守 multi 规则
+  if (o.noRepeat) return { q: undefined, repeat: false };
+  const rep = used.filter(o.pred);
+  if (o.strictPred) {
+    const rq = rep.length ? (o.multi(rep, ys => pickByTier(ys, o.tier, true)) ?? pickByTier(rep, o.tier, true)) : undefined;
+    return { q: rq, repeat: true };
+  }
+  const rq = (rep.length ? o.multi(rep, ys => pickByTier(ys, o.tier, true)) : undefined) ?? o.multi(used, ys => pickByTier(ys, o.tier, true));
+  return { q: rq ?? pickByTier(rep.length ? rep : used, o.tier, true), repeat: true };
 }
 /** r17.1 学霸 r17-9 R3 / R4（裁定 §5.3）：Boss 取题。先出 Boss 专用题（≤ cap、没见过 / 答错过）；want = min(当前档, cap)；从 want 往下到 1 档，每档按
     没见过（难度 ≥3 时受本局配额限制）→ 以前答错 → 见过 → （配额用完、只剩没见过的）没见过；同层里精选（开局题单，Boss 专用题在前）先、再按列表顺序。
@@ -71,7 +83,7 @@ function bossDraw<T extends Q>(allowed: T[], fresh0: T[], o: DrawOpts<T>, cap: n
   let over = false; const pk = (ys: T[]) => { const r = bossTiered(ys, { ...o, cap, boss: o.boss! }); if (r) over = r.over; return r?.q; };
   const by = (xs: T[]) => xs.length ? o.multi(xs, pk) : undefined;
   const f = o.force ? allowed.filter(o.force) : [];
-  const q = (f.length ? by(f) : undefined) ?? by(allowed) ?? pk(fresh0);
+  const q = (f.length ? by(f) : undefined) ?? by(allowed) ?? (o.strictPred ? undefined : by(fresh0)) ?? pk(allowed) ?? (o.strictPred ? undefined : pk(fresh0));
   return q ? { q, over } : undefined;
 }
 /** r12 学霸：本局没出过的题（题号 + 规范化题干都没出过；候选内部同题干只留一道） */

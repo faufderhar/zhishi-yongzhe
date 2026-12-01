@@ -42,22 +42,26 @@ let running = false;
 export async function cacheForOffline(needs: Need[]) {
   if (running || typeof caches === 'undefined' || !navigator.onLine || !needs.length) return; running = true;
   try {
-    const get = (p: string): Promise<{ skills?: Record<string, never> }> => fetch(B() + p).then(r => r.ok ? r.json() : {}).catch(() => ({}));
+    const get = (p: string): Promise<{ skills?: Record<string, never> } | null> => fetch(B() + p).then(r => r.ok ? r.json() : null).catch(() => null);
     const [sk, sf] = await Promise.all([get('fx/skills/manifest.json'), get('sfx/skills-manifest.json')]);
-    const { json, file } = offlineList(needs, sk.skills ?? {}, sf.skills ?? {}); file.push({ url: 'fx/skills/manifest.json', cache: 'zy-anim' });
+    const manFail = (sk ? 0 : 1) + (sf ? 0 : 1);
+    const { json, file } = offlineList(needs, sk?.skills ?? {}, sf?.skills ?? {}); file.push({ url: 'fx/skills/manifest.json', cache: 'zy-anim' });
     const key = needs.map(n => n.grade + ':' + n.subjects.join('')).sort().join('|');
-    const total = json.length * 2 + file.length; let done = 0, failed = 0;
+    const total = json.length * 2 + file.length + manFail; let done = manFail, failed = manFail;
     const one = async (url: string, cache: string) => {
-      const c = await caches.open(cache); const full = new URL(B() + url, location.href).href;
-      if (await c.match(full)) return true;
+      let c: Cache; try { c = await caches.open(cache); } catch { return false; }
+      const full = new URL(B() + url, location.href).href;
+      try { if (await c.match(full)) return true; } catch { /* */ }
       if (!navigator.onLine) return false;
-      const r = await fetch(full).catch(() => null); if (!r?.ok) return false; await c.put(full, r.clone()); return r;
+      const r = await fetch(full).catch(() => null); if (!r?.ok || r.status !== 200) return false;
+      try { await c.put(full, r.clone()); } catch { return false; }
+      return r;
     };
     for (const j of json) {
       await idle();
       const r = await one(j.url, j.cache); let img: string | undefined;
       if (r instanceof Response) img = (await r.json().catch(() => ({})))?.image;
-      else if (r) img = (await (await caches.open(j.cache)).match(new URL(B() + j.url, location.href).href).then(x => x?.json()).catch(() => ({})))?.image;
+      else if (r) { try { img = (await (await caches.open(j.cache)).match(new URL(B() + j.url, location.href).href).then(x => x?.json()).catch(() => ({})))?.image; } catch { /* */ } }
       done++; if (!r) failed++;
       const ok2 = img ? await one(j.url.replace(/[^/]+$/, '') + img, j.cache) : false; done++; if (!ok2) failed++;
       if (done % 10 < 2) save({ done, total, failed, at: Date.now(), key });
@@ -105,9 +109,17 @@ export async function cacheVoiceForOffline(): Promise<VoiceStatus | null> {
   vRunning = true;
   try {
     const base = new URL('voice/', document.baseURI).href;
-    const man = await fetch(base + 'manifest.json').then(r => r.ok ? r.json() : {}).catch(() => ({})) as { items?: Record<string, string | string[]> };
-    const files = voiceFiles(man.items); const c = await caches.open('zy-voice');
+    let manOk = true;
+    const man = await fetch(base + 'manifest.json').then(r => { if (!r.ok) { manOk = false; return {}; } return r.json(); }).catch(() => { manOk = false; return {}; }) as { items?: Record<string, string | string[]> };
+    let c: Cache;
+    try { c = await caches.open('zy-voice'); } catch {
+      const s = scheduleVoiceRetry({ done: 0, total: 0, failed: 1, ok: 0, at: Date.now(), state: 'failed' }); vSave(s); return s;
+    }
+    const files = voiceFiles(man.items);
     let done = 0, failed = 0, ok = 0; const total = files.length; const st = (): VoiceStatus => ({ done, total, failed, ok, at: Date.now(), state: done < total ? 'running' : failed ? 'failed' : 'done' });
+    if (!manOk) {
+      const s = scheduleVoiceRetry({ done: 0, total: 0, failed: 1, ok: 0, at: Date.now(), state: 'failed' }); vSave(s); return s;
+    }
     if (!total) return null;
     await pruneVoiceCache(c, base, files);
     vSave(st()); await idle(); let i = 0;   // 只在开始时等一次空闲：每个文件都等空闲时，动画页面上 500 个文件要好几分钟

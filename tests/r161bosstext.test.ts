@@ -73,6 +73,6 @@ describe('(y) 数字风暴文案 / 能量环 / 横幅', () => {
     expect((rb.match(/tag: skTag/g) ?? []).length).toBe(2);
     expect(rb).toMatch(/\{ringE \?\? bs\.energy\}\/\{ENERGY_CAP\}<small className="ring-tag" data-testid="energy-tag">\{RING_TAG\[rt\]\}<\/small>/);   // r17-6：「保底」→「满5必放」/「答对必放」
     expect(rb).toMatch(/setBs\(ns\); setRingE\(null\);/);
-    expect(readFileSync('src/fx/skillFx.ts', 'utf8')).toMatch(/\$\{o\.tag \? `<small class="skill-tag">\$\{o\.tag\}<\/small>` : ''\}/);
+    expect(readFileSync('src/fx/skillFx.ts', 'utf8')).toMatch(/tagEl\.className = 'skill-tag';[\s\S]{0,80}tagEl\.textContent = o\.tag;/);
   });
 });

@@ -8,6 +8,17 @@ import type { LevelKind } from './grades';
 /** 题库改版后旧关卡 id → 新关卡（按题池重合度生成，见 tools/level_aliases.md）；星级继承 */
 import LEVEL_ALIASES from './levelAliases.json';
 const ALIASES = LEVEL_ALIASES as Record<string, string[]>;
+function expandAliases(seed: Iterable<string>, self?: string): string[] {
+  const seen = new Set<string>();
+  const q = [...seed];
+  while (q.length) {
+    const k = q.shift()!;
+    if (!k || k === self || seen.has(k)) continue;
+    seen.add(k);
+    for (const nx of ALIASES[k] ?? []) if (!seen.has(nx)) q.push(nx);
+  }
+  return [...seen];
+}
 export interface Level { lesson?: string /* r13：所属小节（册别|单元原文），重新分关时按「小节 + 第几关」迁移星星 */; ord?: number; bossPool?: string[] /* r11：本单元 usage=boss 的题（只在 Boss 关，优先出） */; id: string; chapter: string; index: number; kind: LevelKind; name: string; pool: string[] /* question keys */; volume: string; unit: string; aliases?: string[] /* 旧版关卡 id（合并前的小节 Boss），星级继承 */; redirect?: string /* 语文题少的古诗课：卡片直接进同名诗词关 */; fresh?: string[] /* 精英关：生成时留给它、没分进前面普通关的题（策划 r7：精英先出没出现过的本课题） */; parts?: string[] /* 临时合并关：各课单独成关时的 id（得星时同时记到这些 id，拆回后星级保留） */; term?: 1 | 2 /* r17 D：小班期末庆祝关（kinderTerm.ts） */; sem?: 1 | 2 /* r17：题库标的学期（多数题的 term 字段；kinderTerm.withSemesters） */ }
 export interface Chapter { subject: string; name: string; icon: string; levels: Level[]; volumes: string[]; count: number }
 export const AREA: Record<string, [string, string]> = {
@@ -27,7 +38,6 @@ export function splitLesson<T>(plain: T[], legacy = false): T[][] {
   for (let k = 0; k < n; k++) { const sz = base + (k < extra ? 1 : 0); out.push(plain.slice(i, i + sz)); i += sz; }
   return out;
 }
-let LEGACY_SPLIT = false;
 const SUBJECT_ORDER = ['数数', '颜色形状', '认识动物', '生活常识', '儿歌古诗', '数学', '语文', '英语', '诗词', '科学', '历史', '道德与法治', '地理', '政治', '物理', '化学', '生物'];
 
 /** 按「·」分段，但书名号《》里的不算 */
@@ -63,13 +73,13 @@ const UNIT_MARK = /^(?:第[一二三四五六七八九十\d]+(?:单元|[章课�
 export function buildChapters(qs0: Question[], volumes: string[] | null = null, all?: Question[]): Chapter[] {
   // r11：usage=boss 的题不进普通 / 精英题池，只挂到同科目、同册、同单元的 Boss 关（本册 Boss：同册）
   const qs = qs0.filter(q => !isBossOnly(q)); const bq = qs0.filter(isBossOnly);
-  const build = (qs: Question[]): Chapter[] => ensureBoss(linkShortChinese(buildChapters0(qs, volumes), zeroCnLessons(qs, volumes, all)));
-  const chs = build(qs);
+  const build = (qs: Question[], legacy = false): Chapter[] => ensureBoss(linkShortChinese(buildChapters0(qs, volumes, legacy), zeroCnLessons(qs, volumes, all)));
+  const chs = build(qs, false);
   // r13：分关规则改了（平均分）——旧规则下同一小节第 k 个普通关 / 精英关的 id 记成新关的别名，星星按「小节 + 第几关」继承（只升不降，见 migrateStars / starOf）
-  LEGACY_SPLIT = true; let old: Chapter[] = []; try { old = build(qs); } finally { LEGACY_SPLIT = false; }
+  const old = build(qs, true);
   for (const ch of chs) { const oc = old.find(x => x.subject === ch.subject); if (!oc) continue;
     const key = (l: Level) => `${l.kind}|${l.lesson}|${l.ord}`; const om = new Map(oc.levels.filter(l => l.lesson != null).map(l => [key(l), l.id]));
-    for (const l of ch.levels) { if (l.lesson == null) continue; const oid = om.get(key(l)); if (oid && oid !== l.id && !(l.aliases ?? []).includes(oid)) l.aliases = [...(l.aliases ?? []), oid]; } }
+    for (const l of ch.levels) { if (l.lesson == null) continue; const oid = om.get(key(l)); if (oid && oid !== l.id) l.aliases = expandAliases([...(l.aliases ?? []), oid], l.id); } }
   if (bq.length) {
     // 单元名按正常建关的方式算：带上 Boss 题再建一次，看它本来会落在哪一关（科目 / 册 / 单元）
     const home = new Map<string, string>(); const bset = new Set(bq.map(q => q.key));
@@ -91,7 +101,8 @@ export function ensureBoss(chs: Chapter[]): Chapter[] {
       if (ls.length < 2 || pool.length < 8) continue;
       const last = ls[ls.length - 1];
       const id = `${ch.subject}|VB|${pool[0]}`;   // r16.1（题库 v47）：5B / 6B 从 Unit 1 开始，本册 Boss id 变了（E5-034→E5-031、E6-031→E6-028）——旧 id 走 levelAliases.json，星星不丢
-      ch.levels.splice(ch.levels.indexOf(last) + 1, 0, { id, chapter: ch.subject, index: 0, kind: 'boss', name: '本册 Boss', pool, volume: v, unit: last.unit, ...(ALIASES[id] ? { aliases: [...ALIASES[id]] } : {}) });
+      const al = ALIASES[id] ? expandAliases(ALIASES[id], id) : [];
+      ch.levels.splice(ch.levels.indexOf(last) + 1, 0, { id, chapter: ch.subject, index: 0, kind: 'boss', name: '本册 Boss', pool, volume: v, unit: last.unit, ...(al.length ? { aliases: al } : {}) });
     }
     ch.levels.forEach((l, i) => { l.index = i + 1; });
   }
@@ -104,7 +115,7 @@ function zeroCnLessons(qs: Question[], volumes: string[] | null, all?: Question[
   for (const q of all) { if (q.subject !== '语文' || (volumes && !volumes.includes(q.volume))) continue; const k = q.volume + '|' + (q.unit ?? ''); if (!have.has(k) && !out.has(k)) out.set(k, q); }
   return [...out.values()];
 }
-function buildChapters0(qs: Question[], volumes: string[] | null = null): Chapter[] {
+function buildChapters0(qs: Question[], volumes: string[] | null = null, legacy = false): Chapter[] {
   const bySubj = new Map<string, Question[]>();
   for (const q of qs) {
     if (volumes && !volumes.includes(q.volume)) continue;
@@ -127,7 +138,7 @@ function buildChapters0(qs: Question[], volumes: string[] | null = null): Chapte
     list.sort((a, b) => {
       const v = volOrder.indexOf(a.volume) - volOrder.indexOf(b.volume); if (v) return v;
       if (bankOrder) return (fs(a) - fs(b)) || a.order - b.order;   // r16：中班 / 初二 / 高二 册内小节按题库顺序（配合说明 v35–v41）
-      const c = ck(a).localeCompare(ck(b)); if (c) return c;
+      const c = ck(a).localeCompare(ck(b), 'en'); if (c) return c;
       const sa = secNum(a.unit), sb = secNum(b.unit);
       if (sa !== null && sb !== null && sa !== sb) return sa - sb;
       return (firstSeen.get(a.volume + '|' + (a.unit ?? ''))! - firstSeen.get(b.volume + '|' + (b.unit ?? ''))!) || a.order - b.order;
@@ -165,7 +176,7 @@ function buildChapters0(qs: Question[], volumes: string[] | null = null): Chapte
         const chunks: Question[][] = [];
         // r8：多选题属于整个小节：先不参与分段，再加进本小节每个普通关的题池（是否出、出几道由战斗按回合规则定）
         const plain = sb.qs.filter(q => q.type !== '多选');
-        chunks.push(...splitLesson(plain, LEGACY_SPLIT));
+        chunks.push(...splitLesson(plain, legacy));
         const nm = sb.units.map(u => shortUnit(u) || sb.volume).join(' + ') + (g.tag ?? '');
         chunks.forEach((c, k) => normals.push({ c, name: chunks.length > 1 ? `${nm} ${k + 1}` : nm, sub: si }));
       }
@@ -195,7 +206,7 @@ function buildChapters0(qs: Question[], volumes: string[] | null = null): Chapte
       if (all.length >= 12) levels.push({ id: `${subject}|B|${all[0].key}`, chapter: subject, index: levels.length + 1, kind: 'boss', name: '章节 Boss', pool: all.map(q => q.key), ...meta,
         aliases: g.subs.filter((x, i) => i > 0 && x.qs.length >= 12).map(x => `${subject}|B|${x.qs[0].key}`) });
     }
-    for (const l of levels) if (ALIASES[l.id]) l.aliases = [...(l.aliases ?? []), ...ALIASES[l.id]];
+    for (const l of levels) { const al = expandAliases([...(l.aliases ?? []), ...(ALIASES[l.id] ?? [])], l.id); if (al.length) l.aliases = al; }
     const [name, icon] = AREA[subject] ?? [subject + '之地', '⭐'];
     return { subject, name, icon, levels, volumes: volOrder, count: list.length };
   });
@@ -209,7 +220,7 @@ type Sub = { volume: string; units: string[]; qs: Question[]; parts?: string[] }
 export function mergeSmallLessons(subject: string, subs: Sub[]): Sub[] {
   if (NEVER_MERGE.has(subject)) return subs;
   const out: Sub[] = [];
-  const idOf = (x: Sub) => `${subject}|N|${x.qs[0].key}`;
+  const idOf = (x: Sub) => `${subject}|N|${(x.qs.find(q => q.type !== '多选') ?? x.qs[0]).key}`;
   for (const sb of subs) {
     const last = out[out.length - 1];
     const lastOpen = last && last.qs.length < MERGE_BELOW && last.volume === sb.volume;
@@ -258,10 +269,10 @@ export function volRank(v: string) {
   if (/^选择性必修(第一册|上册)$/.test(v)) return 2.61;
   if (/^选择性必修(第二册|中册)$/.test(v)) return 2.62;
   if (/^选择性必修(第三册|下册)$/.test(v)) return 2.63;
+  if (/通用/.test(v)) return 3;
   if (/上册|上$|第一册|7A|\(7A\)/.test(v)) return 1;
   if (/下册|下$|第二册|7B/.test(v)) return 2;
   if (/第三册/.test(v)) return 2.5;   // r15.4.4 题库 v32：政治必修3（必修第三册）排在第二册之后、通用 / 拓展复习之前
-  if (/通用/.test(v)) return 3;
   if (/未标/.test(v)) return 9;
   return 5;
 }
@@ -361,7 +372,8 @@ export function missingPrereqs(levels: Level[], i: number, stars: Record<string,
   return out;
 }
 export function isUnlocked(levels: Level[], i: number, stars: Record<string, number>) {
-  if (levels[i]?.redirect) return true;   // 指向诗词关的卡片：总是可点（进入后按诗词关处理）
+  if (i < 0 || i >= levels.length) return false;
+  if (levels[i].redirect) return true;   // 指向诗词关的卡片：总是可点（进入后按诗词关处理）
   let j = i - 1; while (j >= 0 && levels[j].redirect) j--;   // 跳过指向诗词关的卡片
   const p = levels[j];
   if ((stars[levels[i].id] ?? 0) > 0) return true;   // r14：这一关自己打出过星（不是继承的）就算开着

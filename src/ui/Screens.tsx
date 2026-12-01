@@ -2,7 +2,7 @@ import { VERSION_LABEL } from '../version';
 import { fillKind, sciOf } from '../game/inputKind';
 import { TEST_DOM } from './common';
 import { KINDER_LOCK_VOICE, HAPPY_TOTAL_LINE } from '../game/voiceLines';
-import { skinFor } from '../game/monsterSkin';
+import { skinFor, kinderMon } from '../game/monsterSkin';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Tex } from '../Tex';
 import { Stars, Keypad, fmtMin, NameCount, NAME_MAX, pasteTooLong } from './common';
@@ -10,7 +10,7 @@ import { Sprite, type KMonOut } from './Battle';
 import { qbanUrl, QBAN_CLOUD } from '../game/kinderQban';
 import { runKFinale } from './kFinale';
 import { TERM_TEXT, TERM_KEYS, TERM_IMG, TERM_NAME, TERM_MEDAL_NAME, termOpen, termBlocker, termSlots, termHintKey, type TermNo } from '../game/kinderTerm';
-import { PUPS, SCIFI, type Character } from '../game/characters';
+import { PLAYABLE_CHARS, resolvePlayableChar, type Character } from '../game/characters';
 import { SLEEPY_TEXT, SLEEPY_RESET, SLEEPY_VOICE, TIMEUP_K_TEXT, K_NOSTAR_TEXT, K_AGAIN_TEXT, K_NOSTAR_WHY, K_FIRST_LINE } from '../game/playtime';
 import { PROMPT_BY_TEXT } from '../game/voicePrompts';
 import { GRADE_LABEL, choicesOf, correctText, judge, ttsText, type Question } from '../game/questions';
@@ -24,8 +24,9 @@ import { Modal } from './common';
 import type { GradeKey } from '../game/questions';
 import { isDue, INTERVAL, wrongStale, type WrongEntry } from '../game/wrongbook';
 import { speak, hasVoice, afterVoiceThen, voiceManifest } from '../tts';
-import { useForceEnd } from './Battle';
+import { useForceEnd, usePauseOnHide, usePauseTimeout } from './Battle';
 import { answerFeedback } from '../feedback';
+import { rotateLock } from '../runtimeFlags';
 
 /** 首页年级列表：可玩 + 即将开放（灰） */
 export const HOME_GRADES: { g: GradeKey; open: boolean }[] = [
@@ -77,10 +78,10 @@ export const isStandalone = () => matchMedia('(display-mode: standalone)').match
 function InstallGuide() {
   useInstallPrompt();
   // r10：关掉后 30 天内不再显示；r11：点安装后又在系统框里取消，横幅不消失，改成手动步骤；家长页「安装到主屏幕」随时能再装
-  const [hide, setHide] = useState(() => { const t = Number(localStorage.getItem('zy.installHide')); return t > 1 && Date.now() - t < 30 * 864e5; });
+  const [hide, setHide] = useState(() => { try { const t = Number(localStorage.getItem('zy.installHide')); return t > 1 && Date.now() - t < 30 * 864e5; } catch { return false; } });
   const ios = isIOS();
   if (isStandalone() || hide || (!ios && !deferredPrompt && !installDismissed)) return null;
-  const close = () => { localStorage.setItem('zy.installHide', String(Date.now())); setHide(true); };
+  const close = () => { try { localStorage.setItem('zy.installHide', String(Date.now())); } catch { /* */ } setHide(true); };
   return <div className="install-guide" data-testid="install-guide">
     {ios ? <IosSteps />
       : deferredPrompt ? <button className="btn" data-testid="install-btn" onClick={() => { void promptInstall().then(ok => { if (ok) close(); }); }}>📲 安装到主屏幕</button>
@@ -95,6 +96,7 @@ export function IosSteps() {
 export function ProfileSelect({ profiles, remaining, bonus = {}, bonusCancelled = {}, onPick, onParent, onAdd, onAddRequest, onAddClose, adding, canAdd }: { profiles: Profile[]; remaining: Record<string, number>; bonus?: Record<string, number>; bonusCancelled?: Record<string, boolean>; onPick: (p: Profile) => void; onParent: () => void;
   onAdd: (p: Profile) => void; onAddRequest: () => void; onAddClose: () => void; adding: boolean; canAdd: boolean }) {
   const lpDel = useRef(0); const [delAsk, setDelAsk] = useState<Profile | null>(null);   // r10：长按档案 → 删除说明（要家长密码）
+  useEffect(() => () => { if (lpDel.current > 0) clearTimeout(lpDel.current); }, []);
   return (
     <div className="center-screen">
       <h1 className="title">⚔️ 知识勇者</h1>
@@ -102,7 +104,7 @@ export function ProfileSelect({ profiles, remaining, bonus = {}, bonusCancelled 
       <div className="row gap24 wrap profiles">
         {profiles.map(p => (
           <button key={p.id} className="profile-card" data-testid={'profile-' + p.id} onClick={() => { if (lpDel.current === -1) { lpDel.current = 0; return; } onPick(p); }}
-            onPointerDown={() => { lpDel.current = window.setTimeout(() => { lpDel.current = -1; setDelAsk(p); }, 800); }} onPointerUp={() => { if (lpDel.current > 0) clearTimeout(lpDel.current); }} onPointerLeave={() => { if (lpDel.current > 0) clearTimeout(lpDel.current); }}
+            onPointerDown={() => { if (lpDel.current > 0) clearTimeout(lpDel.current); lpDel.current = window.setTimeout(() => { lpDel.current = -1; setDelAsk(p); }, 800); }} onPointerUp={() => { if (lpDel.current > 0) { clearTimeout(lpDel.current); lpDel.current = 0; } }} onPointerLeave={() => { if (lpDel.current > 0) { clearTimeout(lpDel.current); lpDel.current = 0; } }} onPointerCancel={() => { if (lpDel.current > 0) { clearTimeout(lpDel.current); lpDel.current = 0; } }}
             onContextMenu={e => e.preventDefault()}>
             <span className="big-emoji">{p.avatar}</span><span>{p.name}</span>
             <small>{GRADE_LABEL[p.grade]}</small>
@@ -125,21 +127,22 @@ export function ProfileSelect({ profiles, remaining, bonus = {}, bonusCancelled 
 }
 
 export function CharSelect({ cfg, current, subjects, onPick, onBack }: { cfg: BandConfig; current?: string; subjects?: string[]; onPick: (c: Character) => void; onBack: () => void }) {
-  // 报告 #13：全部角色可选；本年级风格且主修科目在本年级题库里的标「推荐」，排在前面
-  const own = cfg.chars === 'scifi' ? SCIFI : PUPS;
-  const rec = (c: Character) => own.includes(c) && (!subjects?.length || subjects.some(s => s.includes(c.major)));
-  const list = cfg.band === 'K' ? own : [...own.filter(rec), ...own.filter(c => !rec(c)), ...(cfg.chars === 'scifi' ? PUPS : SCIFI)];
+  // 统一角色池：去除重复的科幻形象，全部年级共用 5 位勇者（按本年级科目推荐排序）
+  const own = PLAYABLE_CHARS;
+  const rec = (c: Character) => !subjects?.length || subjects.some(s => s.includes(c.major));
+  const list = cfg.band === 'K' ? own : [...own.filter(rec), ...own.filter(c => !rec(c))];
   // D10：点卡片只是选中，点〔就选它〕才保存；〔返回〕不改动
-  const [sel, setSel] = useState<string | undefined>(current);
+  const curId = resolvePlayableChar(current)?.id;
+  const [sel, setSel] = useState<string | undefined>(curId);
   const chosen = list.find(c => c.id === sel);
   const [detail, setDetail] = useState<string | undefined>(); const detailC = list.find(c => c.id === detail);
   return (
     <div className="center-screen">
       <button className="back labeled" data-testid="back-char" onClick={() => { speak("返回"); onBack(); }} aria-label="返回">← <small>返回</small></button>
-      <h2>{cfg.band === 'K' ? '选角色 · 选一只小狗伙伴' : cfg.band === 'H' ? '选角色 · 选择研究员' : '选角色 · 选择你的勇者'}</h2>
+      <h2>{cfg.band === 'K' ? '选角色 · 选一只小狗伙伴' : '选角色 · 选择你的勇者'}</h2>
       <div className="row gap24 wrap char-list" data-testid="charlist">
         {list.map(c => (
-          <button key={c.id} className={`char-card ${c.id === sel ? 'sel' : ''} ${c.id === current ? 'last' : ''}`} data-testid={'char-' + c.id} aria-pressed={c.id === sel}
+          <button key={c.id} className={`char-card ${c.id === sel ? 'sel' : ''} ${c.id === curId ? 'last' : ''}`} data-testid={'char-' + c.id} aria-pressed={c.id === sel}
             onClick={() => { setSel(c.id); if (cfg.band === 'K' || cfg.band === 'G1') speak(c.name); }}>
             <Sprite className="char-img" c={c} />
             <b>{c.name}</b>
@@ -158,8 +161,10 @@ export function CharSelect({ cfg, current, subjects, onPick, onBack }: { cfg: Ba
       {detailC && <Modal onClose={() => setDetail(undefined)}><h2>{detailC.name} · 技能详情</h2>
         <SkillDetail seg={segOf(cfg.band)} major={detailC.major} testid="skill-detail" />
         <button className="btn" data-testid="skill-detail-ok" onClick={() => setDetail(undefined)}>知道了</button></Modal>}
-      {chosen && skillBlock(segOf(cfg.band), chosen.major) && <button className="btn ghost" data-testid="char-skill-detail" onClick={() => setDetail(chosen.id)}>〔技能详情：{chosen.name}〕</button>}   {/* r17-1：选中后也能从卡片下方打开（键盘可达） */}
-      <button className="btn big" data-testid="char-confirm" disabled={!chosen} onClick={() => { if (!chosen) return; if (cfg.band === 'K' || cfg.band === 'G1') speak(chosen.name + '，出发！'); onPick(chosen); }}>就选它{chosen ? `：${chosen.name}` : ''}</button>
+      <div className="row gap16 wrap char-actions">
+        {chosen && skillBlock(segOf(cfg.band), chosen.major) && <button className="btn ghost" data-testid="char-skill-detail" onClick={() => setDetail(chosen.id)}>〔技能详情：{chosen.name}〕</button>}   {/* r17-1：选中后也能从卡片下方打开（键盘可达） */}
+        <button className="btn big" data-testid="char-confirm" disabled={!chosen} onClick={() => { if (!chosen) return; if (cfg.band === 'K' || cfg.band === 'G1') speak(chosen.name + '，出发！'); onPick(chosen); }}>就选它{chosen ? `：${chosen.name}` : ''}</button>
+      </div>
     </div>
   );
 }
@@ -167,7 +172,7 @@ export function CharSelect({ cfg, current, subjects, onPick, onBack }: { cfg: Ba
 const KIND_LABEL = { normal: '', elite: '精英', boss: 'Boss' };
 /* r17 策划：小班期末关放在主地图上——每个学科章里，大乌云 = 上学期最后一个节点、彩虹云 = 下学期最后一个节点（同一关）。
    没解锁 = 灰色小云剪影；解锁后第一次看到 = 轻轻弹一下 + 朗读开场白（每档案每学期一次） */
-const termNodeImg = (t: TermNo) => (import.meta.env?.BASE_URL ?? './') + (t === 1 ? qbanUrl(QBAN_CLOUD, 'default').replace(/^\.\//, '') : TERM_IMG.intro2);
+const termNodeImg = (t: TermNo) => t === 1 ? qbanUrl(QBAN_CLOUD, 'default') : (import.meta.env?.BASE_URL ?? './') + TERM_IMG.intro2;
 function TermNode({ l, open, s, hint, nudge, onClick }: { l: Level; open: boolean; s: number; hint: boolean; nudge: boolean; onClick: () => void }) {
   const t = l.term!; const ref = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (hint) ref.current?.scrollIntoView?.({ block: 'nearest' }); }, [hint]);   // 刚解锁：节点可能在下面，滚进视野再弹
@@ -177,9 +182,9 @@ function TermNode({ l, open, s, hint, nudge, onClick }: { l: Level; open: boolea
     {s > 0 ? <img className="kterm-map-medal" src={(import.meta.env?.BASE_URL ?? './') + TERM_IMG.medal[t]} alt={TERM_MEDAL_NAME[t]} data-testid={`term-medal-${t}`} draggable={false} /> : null}<Stars n={s} />
   </button>;
 }
-export function MapScreen({ p, cfg, chapters, termLevels = [], progress, wrong, remaining, bonus = 0, bonusCancelled = false, c, onLevel, onBack, onWrongBook, onReview, onChar, chapterIdx, setChapterIdx }: {
+export function MapScreen({ p, cfg, chapters, termLevels = [], progress, wrong, remaining, bonus = 0, bonusCancelled = false, c, onLevel, onBack, onWrongBook, onReview, onChar, onSwitchGrade, chapterIdx, setChapterIdx }: {
   p: Profile; cfg: BandConfig; chapters: Chapter[]; termLevels?: Level[]; progress: Progress; wrong: WrongEntry[]; remaining: number; bonus?: number; bonusCancelled?: boolean; c: Character | undefined;
-  onLevel: (l: Level) => void; onBack: () => void; onWrongBook: () => void; onReview: () => void; onChar: () => void;
+  onLevel: (l: Level) => void; onBack: () => void; onWrongBook: () => void; onReview: () => void; onChar: () => void; onSwitchGrade?: () => void;
   chapterIdx: number; setChapterIdx: (i: number) => void;
 }) {
   const ch = chapters[Math.min(chapterIdx, chapters.length - 1)];
@@ -195,19 +200,22 @@ export function MapScreen({ p, cfg, chapters, termLevels = [], progress, wrong, 
   const due = wrong.filter(e => isDue(e)).length;
   // 地图提示气泡（策划 X-11 / J-7）：锁定关卡说明、长按看全称、首次出现精英/Boss
   const [tip, setTip] = useState<string>(); const [shake, setShake] = useState<string>();
-  const [lockHint, setLockHint] = useState<string>(); const lockHintT = useRef(0);   // r16 小萌新：点锁住的关 → 要先打的关跳动 + 👆
+  const [lockHint, setLockHint] = useState<string>(); const lockHintT = useRef(0); const shakeT = useRef(0);   // r16 小萌新：点锁住的关 → 要先打的关跳动 + 👆
   const lp = useRef(0);
-  const tipOff = useRef<(() => void) | undefined>(undefined); useEffect(() => () => tipOff.current?.(), []);
+  const tipOff = useRef<(() => void) | undefined>(undefined); useEffect(() => () => { tipOff.current?.(); clearTimeout(lockHintT.current); clearTimeout(shakeT.current); if (lp.current > 0) clearTimeout(lp.current); }, []);
   /* r15.4.4：提示条（未解锁、Boss 提示）至少 4 秒，读完再收起（最多 9 秒） */
   const say = (t: string, voice: boolean) => { setTip(t); if (voice) speak(t.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '').trim()); tipOff.current?.(); tipOff.current = afterVoiceThen(4000, 9000, () => setTip(x => x === t ? undefined : x)); };
   useEffect(() => {
     const k = 'zy.bossTip.' + p.id;
-    if (ch?.levels.some(l => l.kind !== 'normal') && !localStorage.getItem(k)) { localStorage.setItem(k, '1'); say(cfg.band === 'K' ? '这里有小怪兽等你交朋友！' : '这里有厉害的大怪兽！', cfg.band === 'K'); }
+    try { if (ch?.levels.some(l => l.kind !== 'normal') && !localStorage.getItem(k)) { localStorage.setItem(k, '1'); say(cfg.band === 'K' ? '这里有小怪兽等你交朋友！' : '这里有厉害的大怪兽！', cfg.band === 'K'); } } catch { /* */ }
   }, [ch?.subject]);
   const timeUp = remaining <= 0;
   const [termHint, setTermHint] = useState<TermNo>();
   useEffect(() => {   // r17：期末关刚解锁 → 节点轻轻弹一下 + 读开场白（每档案每学期一次，记住了下次不再来）
-    if (timeUp) return; const t = termLevels.map(l => l.term!).find(t => termReal(t) && !localStorage.getItem(termHintKey(p.id, t))); if (!t) return;
+    if (timeUp) return;
+    let t: TermNo | undefined;
+    try { t = termLevels.map(l => l.term!).find(t => termReal(t) && !localStorage.getItem(termHintKey(p.id, t))); } catch { t = undefined; }
+    if (!t) return;
     try { localStorage.setItem(termHintKey(p.id, t), '1'); } catch { /* */ }
     setTermHint(t); speak(TERM_TEXT.intro[t], 'zh-CN', { keys: [TERM_KEYS.intro[t]] }); const id = window.setTimeout(() => setTermHint(undefined), 1600); return () => clearTimeout(id);
   }, [termLevels, progress.stars, p.id, timeUp]);
@@ -221,16 +229,17 @@ export function MapScreen({ p, cfg, chapters, termLevels = [], progress, wrong, 
             return ts.map(tl => { const t = tl.term!, op = termIsOpen(t), st = op ? starOf(tl, progress.stars) : 0;
               return <TermNode key={tl.id} l={tl} open={op} s={st} hint={termHint === t} nudge={shake === tl.id} onClick={() => {
                 if (timeUp) { showSleepy(); return; }
-                if (!op) { setShake(tl.id); setTimeout(() => setShake(undefined), 500); const b = termBlocker(chapters, t, progress.stars); say(`🔒 ${t === 1 ? '上' : '下'}学期的每一课都打一关，就能来这里庆祝啦${b ? `（还差：${b.chapter} · ${b.unit}）` : ''}`, false); speak(KINDER_LOCK_VOICE); return; }
+                if (!op) { setShake(tl.id); clearTimeout(shakeT.current); shakeT.current = window.setTimeout(() => setShake(undefined), 500); const b = termBlocker(chapters, t, progress.stars); say(`🔒 ${t === 1 ? '上' : '下'}学期的每一课都打一关，就能来这里庆祝啦${b ? `（还差：${b.chapter} · ${b.unit}）` : ''}`, false); speak(KINDER_LOCK_VOICE); return; }
                 onLevel(tl); }} />; }); };
   return (
     <div className="map">
       <div className="map-top">
-        <button className="back-inline labeled" data-testid="map-back" onClick={() => { speak('返回选年级'); onBack(); }} aria-label="返回选年级">← <small>返回</small></button>
+        <button className="back-inline labeled" data-testid="map-back" onClick={() => { speak('返回'); onBack(); }} aria-label="返回选孩子">← <small>返回</small></button>
         {/* r15.4 学霸：在别的年级玩时写明这是哪个年级的档案（「初一同学 · 初一档案 · 在玩高一的关卡」），不会被当成高一档案名取错 */}<span className="who" data-testid="map-who">{p.avatar} {p.name} · {(() => { const hg = (p as { homeGrade?: GradeKey }).homeGrade; return hg && hg !== p.grade ? `${GRADE_LABEL[hg]}档案 · 在玩${GRADE_LABEL[p.grade]}的关卡` : GRADE_LABEL[p.grade]; })()}</span>
         <span className="star-total" data-testid="star-total" title={progress.masteredStars ? `关卡 ${levelStarsTotal} + 错题掌握 ${progress.masteredStars}` : undefined}>★ {levelStarsTotal}{progress.masteredStars ? <small> ＋掌握 {progress.masteredStars}</small> : null}</span>
         <span className={`time-left ${timeUp ? 'warn' : ''}`} data-testid="time-left">⏳ {timeLeftText(remaining, bonus, bonusCancelled)}</span>
         <span className="grow" />
+        {onSwitchGrade && <button className="chip" onClick={onSwitchGrade} data-testid="switch-grade">🎓 换年级</button>}
         <button className="chip" onClick={onChar} data-testid="change-char">{c ? <Sprite className="chip-img" c={c} /> : '🐶'} 选角色</button>
         {cfg.band !== 'K' && <button className="chip" data-testid="wrongbook" onClick={onWrongBook}>📕 错题本 {wrong.length}</button>}
         {cfg.band !== 'K' && <button className={`chip ${due ? 'hot' : ''}`} data-testid="review" disabled={!due || timeUp} onClick={onReview}>🔁 今日复习 {Math.min(due, 10)}</button>}
@@ -255,21 +264,24 @@ export function MapScreen({ p, cfg, chapters, termLevels = [], progress, wrong, 
               {head && <div className="unit-head" data-testid="unit-head"><small>{l.volume}</small> {l.unit}</div>}
               <button key={l.id} className={`level ${l.kind} ${open ? '' : 'locked'} ${s ? 'done' : ''} ${shake === l.id ? 'nudge' : ''} ${lockHint === l.id ? 'lock-target' : ''}`} aria-disabled={!open || timeUp}
                 data-testid={`level-${i + 1}`} data-locked={open ? '0' : '1'}
-                onPointerDown={() => { lp.current = window.setTimeout(() => { lp.current = -1; say('📖 ' + l.name, false); }, 550); }}
-                onPointerUp={() => { if (lp.current > 0) clearTimeout(lp.current); }} onPointerLeave={() => { if (lp.current > 0) clearTimeout(lp.current); }}
+                onPointerDown={() => { if (lp.current > 0) clearTimeout(lp.current); lp.current = window.setTimeout(() => { lp.current = -1; say('📖 ' + l.name, false); }, 550); }}
+                onPointerUp={() => { if (lp.current > 0) { clearTimeout(lp.current); lp.current = 0; } }} onPointerLeave={() => { if (lp.current > 0) { clearTimeout(lp.current); lp.current = 0; } }} onPointerCancel={() => { if (lp.current > 0) { clearTimeout(lp.current); lp.current = 0; } }}
                 onContextMenu={e => e.preventDefault()}
                 onClick={() => {
                   if (lp.current === -1) { lp.current = 0; return; }   // 长按看全称，不进关
                   if (timeUp) { showSleepy(); return; }
-                  if (!open) { setShake(l.id); setTimeout(() => setShake(undefined), 500); { const miss = missingPrereqs(ch.levels, i, progress.stars), need = miss.map(x => x.name); if (need.length && cfg.band === 'K') { say(`🔒 还要先打赢（共 ${need.length} 关）：${need.join('、')}`, false); speak(KINDER_LOCK_VOICE);
+                  if (!open) { setShake(l.id); clearTimeout(shakeT.current); shakeT.current = window.setTimeout(() => setShake(undefined), 500); { const miss = missingPrereqs(ch.levels, i, progress.stars), need = miss.map(x => x.name); if (need.length && cfg.band === 'K') { say(`🔒 还要先打赢（共 ${need.length} 关）：${need.join('、')}`, false); speak(KINDER_LOCK_VOICE);
                     setLockHint(miss[0].id); clearTimeout(lockHintT.current); lockHintT.current = window.setTimeout(() => setLockHint(undefined), 3500); /* r16 小萌新：要先打的那一关跳动 + 👆 */ } else say(need.length ? `🔒 还要先打赢（共 ${need.length} 关）：${need.join('、')}` : '🔒 先打赢前一关，就能打开这一关哦', true); } return; }   // r15.4：小班朗读不念关名（关名没录音），屏幕上照样写
                   onLevel(l);
                 }}>
                 {lockHint === l.id && <span className="lock-hint" data-testid="lock-hint" aria-hidden>👆</span>}
                 <span className="lv-no">{open ? (l.kind === 'boss' ? '👑' : l.kind === 'elite' ? '⚡' : i + 1) : '🔒'}</span>
                 {l.kind === 'normal' ? <span className={`lv-name ${l.name.length > 10 ? 'long' : ''}`} title={l.name}>{l.name}</span>
-                  : (() => { const bk = l.kind === 'boss' ? skinFor(ch.subject, 'boss', cfg.band, l.unit, { grade: l.pool[0]?.split(':')[0], volume: l.volume }) : null;   /* r15.3 学霸：Boss 标签（含锁着时）用这只 Boss 自己的主色，和战斗里的怪物同一个 hue-rotate */
-                    return <span className={`kind-tag ${l.kind}`} data-testid="kind-tag" data-hue={bk?.hue ?? ''} style={bk?.hue ? { filter: `hue-rotate(${bk.hue}deg)` } : undefined}>{l.kind === 'elite' ? '精英挑战' : `${l.name === '本册 Boss' ? '本册' : '章节'} Boss · ${bk?.name ?? ch.subject}`}</span>; })()}
+                  : (() => {
+                    const km = cfg.band === 'K' && l.kind === 'boss' ? kinderMon(ch.subject, 'boss', { grade: l.pool[0]?.split(':')[0], unit: l.unit }) : null;
+                    const bk = !km && l.kind === 'boss' ? skinFor(ch.subject, 'boss', cfg.band, l.unit, { grade: l.pool[0]?.split(':')[0], volume: l.volume }) : null;   /* r15.3 学霸：Boss 标签（含锁着时）用这只 Boss 自己的主色，和战斗里的怪物同一个 hue-rotate */
+                    return <span className={`kind-tag ${l.kind}`} data-testid="kind-tag" data-hue={bk?.hue ?? ''} style={bk?.hue ? { filter: `hue-rotate(${bk.hue}deg)` } : undefined}>{l.kind === 'elite' ? '精英挑战' : `${l.name === '本册 Boss' ? '本册' : '章节'} Boss · ${km?.skin?.name ?? bk?.name ?? ch.subject}`}</span>;
+                  })()}
 <Stars n={s} />
               </button>{termAfter(i)}</Fragment>
             );
@@ -333,13 +345,14 @@ export function ResultScreen({ kind, kTerm, kMon, playN, endReason, chalHint = f
      不再写「同一关每天从第 3 次起不再加星……」这类给大人看的长句，规则说明挪到家长页。其他年级不变 */
   /* r15.4.4：只有今天第 3 次起（capped，真的不加星）才说「明天再来吧」。第 2 次照规则加星：显示这次得的星星，朗读「真棒！再玩一关吧」。
      以前「没超过最佳」也走这一页（r14.1 起重玩没超过最佳就不显示大星星），第 2 次全对也看不到星星 */
-  const kNoStar = cfg.band === 'K' && !kTime && capped;
+  const kNoStar = cfg.band === 'K' && !kTime && capped && win;
+  const kQuit = cfg.band === 'K' && !forcedTimeUp && !!quit && !win;
   const kAgain = cfg.band === 'K' && !kTime && !capped && playN === 2;
   const noStarSay = () => speak(`${K_NOSTAR_TEXT}。${K_NOSTAR_WHY}`, 'zh-CN', { keys: ['p:res_k_done', 'p:res_k_why'] });   // r16 小萌新：接着说原因
   const kHappy = cfg.band === 'K' && win && kinder ? kinder.first + kinder.retry + kinder.demo : 0;   // r16.3：开心值总数（每题亮一个）
   useKAuto(kNoStar, has => { const a = kResultAuto(kHappy, [{ text: K_NOSTAR_TEXT, key: 'p:res_k_done' }, { text: K_NOSTAR_WHY, key: 'p:res_k_why' }], has); speak(a.text, 'zh-CN', a.keys ? { keys: a.keys } : {}); }, [kNoStar]);
-  // r17：闯关成功动画（小班 / 中班赢了、这次加星的正常结算；时间到 / 不加星 / 强制结算不演）
-  const kFin = cfg.band === 'K' && win && !kNoStar && !kTime && !forcedTimeUp && !kTerm;   // r17 D：期末关结算页是奖章，不演「变朋友」
+  // r17：闯关成功动画（小班 / 中班赢了、这次加星的正常结算；时间到 / 不加星 / 强制结算 / 中途退出不演）
+  const kFin = cfg.band === 'K' && win && !kQuit && !kNoStar && !kTime && !forcedTimeUp && !kTerm;   // r17 D：期末关结算页是奖章，不演「变朋友」
   const rootRef = useRef<HTMLDivElement>(null); const finRef = useRef<ReturnType<typeof runKFinale> | null>(null);
   useLayoutEffect(() => { if (!kFin || !rootRef.current) return; const f = runKFinale(rootRef.current, hasVoice()); finRef.current = f; return () => { f.stop(); finRef.current = null; }; }, [kFin]);
   useEffect(() => { if (cfg.band === 'K' && forcedTimeUp) { const id = setTimeout(() => speak(TIMEUP_K_TEXT), 800); return () => clearTimeout(id); } }, [cfg.band, forcedTimeUp]);
@@ -347,6 +360,7 @@ export function ResultScreen({ kind, kTerm, kMon, playN, endReason, chalHint = f
     <div className={`center-screen result-screen ${kFin ? 'kfin' : ''}`} data-ktime={kTime ? '1' : undefined} ref={rootRef} data-testid="result-screen">
       {kFin && <div className="kfin-layer" data-kfin="layer" aria-hidden />}
       {cfg.band === 'K' && forcedTimeUp ? <><div className="big-emoji xl" aria-hidden>😴</div><div className="row gap16 kt-title"><h1 data-testid="result-title">{TIMEUP_K_TEXT}</h1>{hasVoice() && <button className="kspeaker" aria-label="再听一遍" data-testid="timeup-replay" onClick={() => speak(TIMEUP_K_TEXT)}>🔊</button>}</div><p data-testid="timeup">⏰ 今天的时间到啦</p></>
+      : kQuit ? <><div className="big-emoji xl" aria-hidden>🌈</div><h1 data-testid="result-title">先休息一下，下次再来玩！</h1><p className="ksub">答对的题都记住啦，下次接着和{kMon?.name ?? '小乌云'}玩～</p></>
       : kNoStar ? <><div className="big-emoji xl" aria-hidden data-testid="result-k-icon">🌈</div><div className="row gap16 kt-title"><h1 data-testid="result-k-done">{K_NOSTAR_TEXT}</h1>{hasVoice() && <button className="kspeaker" aria-label="再听一遍" data-testid="result-k-replay" onClick={noStarSay}>🔊</button>}</div>
         {/* r16 小萌新：不认字也看得懂——今天玩了 3 次 → 月亮（睡一觉）→ 明天的星星 */}
         <div className="knostar-why" data-testid="result-k-why" role="img" aria-label={K_NOSTAR_WHY}><span className="kplays">{[1, 2, 3].map(n => <b key={n}>{n}</b>)}</span><span className="karrow">➜</span><span>🌙</span><span className="karrow">➜</span><span className="kstar-tmr">⭐</span></div></>
@@ -466,25 +480,31 @@ export function WrongBookScreen({ wrong, byKey, onBack, onReview , timeUp = fals
 /** 复习模式：不战斗，逐题作答，按盒子法更新 */
 export function ReviewSession({ questions, onAnswer, onDone }: { questions: Question[]; onAnswer: (q: Question, correct: boolean, ans: string) => void; onDone: (right: number, total: number) => void }) {
   const [i, setI] = useState(0);
-  useForceEnd(() => onDone(right.n, i));   // r10：复习也受时长限制（到时 + 3 分钟收尾后强制结束）
   const [res, setRes] = useState<null | { ok: boolean; ans: string }>(null);
   const [input, setInput] = useState('');
   const [multi, setMulti] = useState<string[]>([]);
+  const [paused, setPaused] = useState(false);
+  const submittedRef = useRef(false);
   const right = useMemo(() => ({ n: 0 }), []);
+  usePauseOnHide(setPaused, paused);
+  usePauseTimeout(paused, () => onDone(right.n, i + (res ? 1 : 0)));
+  useForceEnd(() => onDone(right.n, i + (res ? 1 : 0)));   // r10：复习也受时长限制（到时 + 3 分钟收尾后强制结束）
   const q = questions[i];
   if (!q) return null;
   const submit = (v: string) => {
-    if (res) return;
+    if (res || submittedRef.current || paused || rotateLock() || document.querySelector('.tab-inactive')) return;
+    submittedRef.current = true;
     const ok = judge(q, q.type === '多选' ? v.split('') : v) === 'full';
     if (ok) right.n++;
     answerFeedback(ok); onAnswer(q, ok, v); setRes({ ok, ans: v });
   };
-  const next = () => { if (i + 1 >= questions.length) onDone(right.n, questions.length); else { setI(i + 1); setRes(null); setInput(''); setMulti([]); } };
+  const next = () => { submittedRef.current = false; if (i + 1 >= questions.length) onDone(right.n, questions.length); else { setI(i + 1); setRes(null); setInput(''); setMulti([]); } };
   const tts = ttsText(q);
   return (
     <div className="review">
       <div className="hud"><b>🔁 错题复习</b><span>{i + 1}/{questions.length}</span><span>答对 {right.n}</span><span className="grow" />
         <button className="pause-btn" aria-label="结束" data-testid="review-exit" onClick={() => onDone(right.n, i + (res ? 1 : 0))}>✕</button></div>
+      {paused && <Modal><div data-testid="review-paused"><h2>已暂停</h2><button className="btn" onClick={() => setPaused(false)}>继续复习</button></div></Modal>}
       <div className="review-card">
         <div className="qmeta">{q.subject} · {q.type}{tts && <button className="mini" onClick={() => speak(tts, q.subject === '英语' ? 'en' : 'zh-CN')}>🔊</button>}</div>
         <div className="qtext"><Tex text={q.question} /></div>

@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { parseImage, shapeSvg } from '../game/shapes';
 /** 选项 / 题干图片：形状键 → SVG；相对路径 → 懒加载 img，加载失败回退文字（emoji）；未知形状：有文字用文字，否则占位 */
 export function QImage({ image, fallback, cls }: { image?: string; fallback: ReactNode; cls: string }) {
   const r = parseImage(image); const [bad, setBad] = useState(false);
+  useEffect(() => { setBad(false); }, [image]);
   if (r.kind === 'none') return <>{fallback}</>;
   if (r.kind === 'shape') {
     if (!r.known && fallback) return <>{fallback}</>;

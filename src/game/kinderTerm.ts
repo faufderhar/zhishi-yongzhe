@@ -96,8 +96,9 @@ export function termBlocker(chapters: Chapter[], t: TermNo, stars: Record<string
 export function termQuestions(chapters: Chapter[], t: TermNo, stars: Record<string, number>, byKey: Map<string, Question>, ok: (q: Question) => boolean, n: number, rnd = Math.random): Question[] {
   const bySubj = new Map<string, Question[]>(); const seen = new Set<string>();
   const ms = termMembers(chapters, t), done = ms.filter(x => starOf(x.l, stars) > 0);
-  const cnt = new Set(done.flatMap(x => x.l.pool)).size;
-  for (const x of cnt >= n ? done : ms.filter(x => isUnlocked(x.ch.levels, x.i, stars))) {
+  const doneKeys = new Set<string>();
+  for (const x of done) for (const k of x.l.pool) { const q = byKey.get(k); if (q && ok(q)) doneKeys.add(k); }
+  for (const x of doneKeys.size >= n ? done : ms.filter(x => isUnlocked(x.ch.levels, x.i, stars))) {
     for (const k of x.l.pool) { const q = byKey.get(k); if (!q || seen.has(k) || !ok(q)) continue; seen.add(k); const a = bySubj.get(x.ch.subject) ?? []; a.push(q); bySubj.set(x.ch.subject, a); } }
   const lists = shuffle([...bySubj.values()].map(a => shuffle(a, rnd)), rnd); const out: Question[] = [];
   for (let r = 0; out.length < n && lists.some(a => a.length > r); r++) for (const a of lists) { if (out.length >= n) break; if (a[r]) out.push(a[r]); }

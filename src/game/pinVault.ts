@@ -8,15 +8,38 @@ export interface PinVault { pinHash: string; pinHint?: { q: string; a: string };
 export const RESET_DELAY_MS = 72 * 3600e3;   // r12（策划）：24 → 72 小时
 const LS = 'zy.pinBackup', CACHE = 'zy-pin', CKEY = './__zy_pin__';
 const ok = (x: unknown): x is PinVault => !!x && typeof (x as PinVault).pinHash === 'string' && (x as PinVault).pinHash.length > 0;
+const cleanVaultHint = (x: unknown): { q: string; a: string } | undefined => {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return undefined;
+  const h = x as Record<string, unknown>;
+  return typeof h.q === 'string' && h.q.trim() && typeof h.a === 'string' && h.a ? { q: h.q, a: h.a } : undefined;
+};
 export const vaultOf = (s: { pinHash?: string; pinHint?: { q: string; a: string }; pinRec?: string }): PinVault | null => s.pinHash ? { pinHash: s.pinHash, pinHint: s.pinHint, recHash: s.pinRec } : null;
 export function writeLocal(v: PinVault | null) { try { if (v) localStorage.setItem(LS, JSON.stringify({ hash: v.pinHash, hint: v.pinHint, rec: v.recHash })); else localStorage.removeItem(LS); } catch { /* */ } }
-export function readLocal(): PinVault | null { try { const x = JSON.parse(localStorage.getItem(LS) ?? 'null'); return x && typeof x.hash === 'string' ? { pinHash: x.hash, pinHint: x.hint, recHash: x.rec } : null; } catch { return null; } }
+export function readLocal(): PinVault | null {
+  try {
+    const x = JSON.parse(localStorage.getItem(LS) ?? 'null');
+    if (!x || typeof x !== 'object' || typeof x.hash !== 'string' || !x.hash) return null;
+    const hint = cleanVaultHint(x.hint);
+    const rec = typeof x.rec === 'string' && x.rec ? x.rec : undefined;
+    return { pinHash: x.hash, ...(hint ? { pinHint: hint } : {}), ...(rec ? { recHash: rec } : {}) };
+  } catch { return null; }
+}
 export async function writeCache(v: PinVault | null) {
   try { if (typeof caches === 'undefined') return; const c = await caches.open(CACHE);
     if (v) await c.put(CKEY, new Response(JSON.stringify(v), { headers: { 'content-type': 'application/json' } })); else await c.delete(CKEY); } catch { /* */ }
 }
 export async function readCache(): Promise<PinVault | null> {
-  try { if (typeof caches === 'undefined') return null; const r = await (await caches.open(CACHE)).match(CKEY); if (!r) return null; const v = await r.json(); return ok(v) ? v : null; } catch { return null; }
+  try {
+    if (typeof caches === 'undefined') return null;
+    const r = await (await caches.open(CACHE)).match(CKEY);
+    if (!r) return null;
+    const v = await r.json();
+    if (!ok(v)) return null;
+    const hint = cleanVaultHint(v.pinHint);
+    const rec = typeof v.recHash === 'string' && v.recHash ? v.recHash : undefined;
+    const at = typeof v.at === 'number' && Number.isFinite(v.at) ? v.at : undefined;
+    return { pinHash: v.pinHash, ...(hint ? { pinHint: hint } : {}), ...(rec ? { recHash: rec } : {}), ...(at !== undefined ? { at } : {}) };
+  } catch { return null; }
 }
 /** 从所有副本里找一份（设置 → localStorage → 孩子档案 → Cache Storage） */
 export async function findVault(settings: { pinHash?: string; pinHint?: { q: string; a: string }; pinRec?: string } | undefined, profiles: { pinVault?: PinVault }[]): Promise<PinVault | null> {

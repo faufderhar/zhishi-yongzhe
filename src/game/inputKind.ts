@@ -5,18 +5,17 @@
    - letters 所有可接受答案都能用自带字母键盘按出来（a–z、空格、' -），且是英语或答案里有字母（保持 r15 的英语体验）
    - ime     其余（任何一个答案不是纯数、也不全是字母键盘能打的：汉字、化学式 H2O、带标点…）→ 系统输入法（普通文本框，inputmode=text）
    判分统一走 questions.ts judge（全角 / 半角、空白已归一）。 */
-import type { Question } from './questions';
+import { normNumText, normSciBody, parseNum, type Question } from './questions';
 export type FillKind = 'num' | 'letters' | 'ime';
-/** 纯数：去掉空白后是 整数 / 小数 / 分数 / 带分数（1又1/2、1 1/2）/ 百分数 / 科学计数（e 或 ×10^） */
-export function isPureNumber(a: string): boolean {
-  const t = a.normalize('NFKC').trim().replace(/[−–]/g, '-').replace(/^\+/, '');
-  if (/^-?\d+(?:又|\s+)\d+\/\d+$/.test(t)) return true;
-  const u = t.replace(/\s+/g, '').replace(/×10\^?/g, 'e');
-  return /^-?(\d+\.?\d*|\.\d+)(e-?\d+)?%?$/i.test(u) || /^-?\d+(\.\d+)?\/-?\d+(\.\d+)?$/.test(u);
-}
+/** 纯数：与 parseNum 完全同源（整数 / 小数 / 分数 / 带分数 / 百分数 / 科学计数，不含分母为 0 或溢出） */
+export const isPureNumber = (a: string): boolean => parseNum(a) !== null;
 /** 数字键盘能直接按出来（7 8 9 4 5 6 1 2 3 - 0 . / 和高中的 ×10ⁿ） */
-export const numTypeable = (a: string, sci: boolean) => { const u = a.normalize('NFKC').trim().replace(/\s+/g, '').replace(/×10\^?/g, 'e').replace(/[−–]/g, '-');
-  return (sci ? /^[0-9.\-/e]+$/ : /^[0-9.\-/]+$/).test(u) && !/^[e]|e$/.test(u); };
+export const numTypeable = (a: string, sci: boolean) => {
+  if (!isPureNumber(a)) return false;
+  const u = normSciBody(normNumText(a));
+  if (/^-?\d+(?:\.\d+)?\/-?\d+(?:\.\d+)?$/.test(u)) return true;
+  return (sci ? /^-?(?:\d+\.?\d*|\.\d+)(?:e-?\d+)?$/i : /^-?(?:\d+\.?\d*|\.\d+)$/).test(u);
+};
 /** 字母键盘能直接按出来（a–z 不分大小写、空格、' -；弯撇号 / 各种连字符判分时归一） */
 export const lettersTypeable = (a: string) => /^[a-z '\-]+$/.test(a.normalize('NFKC').toLowerCase().replace(/[’‘ʼ′`]/g, "'").replace(/[‐‑‒–—−]/g, '-').trim().replace(/\s+/g, ' '));
 /* r16.1（题库 v48 input_type）：唯一的键盘决定点。
