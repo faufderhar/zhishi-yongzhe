@@ -1,138 +1,105 @@
-/* r15.3 技术QA R152-4：覆盖恢复 / 撤销恢复写库前清洗数字——1e308、负数、"NaN"、null 等不再原样存进去。
-   读的时候各处也会夹，但库里不该留脏值（导出再导入、旧版本读取都会出问题） */
 import { XP_MAX, MASTERED_MAX } from './limits';
-import { clampLock, LK_PIN, LK_HINT, LK_REC, LK_CANCEL, LK_IMPORT } from './pin';
-import { RESET_DELAY_MS } from './pinVault';
+import { clampLock, LOCK_KEYS_ALL, PIN_MARK } from './pin';
+import { RESET_DELAY_MS, cleanHint } from './pinVault';
 import { cleanElectives } from './electives';
+export { cleanHint };
+
 type R = Record<string, unknown>;
-const isObj = (x: unknown): x is R => !!x && typeof x === 'object' && !Array.isArray(x);
-/** 有限数且在 [lo, hi] 内；可选取整。不合格返回 undefined（调用方丢掉该项） */
-export function num(v: unknown, lo: number, hi: number, int = false): number | undefined {
-  if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
-  const c = Math.min(hi, Math.max(lo, v)); return int ? Math.round(c) : c;
+const isObj = (x: unknown): x is R => !!x && typeof x === 'object' && !Array.isArray(x), DAY_SEC = 86400, NET_SKEW_MS = 864e5;
+export const SNOOZE_MAX_MS = 30 * 864e5, LIMIT_MIN = 5, LIMIT_MAX = 240;
+export const num = (v: unknown, lo: number, hi: number, int = false): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) ? (int ? Math.round(v < lo ? lo : v > hi ? hi : v) : (v < lo ? lo : v > hi ? hi : v)) : undefined;
+function mapObj<T>(x: unknown, fn: (v: unknown, k: string) => T | undefined): Record<string, T> | undefined {
+  if (!isObj(x)) return undefined; const out: Record<string, T> = {};
+  for (const k in x) { const r = fn(x[k], k); if (r !== undefined) out[k] = r; } return out;
 }
-const DAY_SEC = 86400;
+function cleanInts(x: unknown, lo: number, hi: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (isObj(x)) for (const k in x) { const v = x[k]; if (typeof v === 'number' && Number.isFinite(v)) out[k] = Math.round(v < lo ? lo : v > hi ? hi : v); }
+  return out;
+}
+function clampFields(o: R, specs: readonly [string, number, boolean?][]) {
+  for (const [k, hi, int = true] of specs) if (k in o) { const v = num(o[k], 0, hi, int); if (v === undefined) delete o[k]; else o[k] = v; }
+}
 export function cleanProgress(x: unknown) {
   if (!isObj(x)) return undefined;
-  const stars: Record<string, number> = {}; if (isObj(x.stars)) for (const [k, v] of Object.entries(x.stars)) { const n = num(v, 0, 3, true); if (n !== undefined) stars[k] = n; }
-  const plays: Record<string, { day: string; count: number }> = {}; if (isObj(x.plays)) for (const [k, v] of Object.entries(x.plays)) { if (!isObj(v) || typeof v.day !== 'string') continue; const c = num(v.count, 0, 999, true); if (c !== undefined) plays[k] = { day: v.day, count: c }; }
-  const termLit: Record<string, number> = {}; if (isObj(x.termLit)) for (const [k, v] of Object.entries(x.termLit)) { const n = num(v, 0, 20, true); if (n !== undefined) termLit[k] = n; }   // r17：小班期末关已点亮的爱心
+  const plays = mapObj(x.plays, v => { if (!isObj(v) || typeof v.day !== 'string') return undefined; const c = num(v.count, 0, 999, true); return c === undefined ? undefined : { day: v.day, count: c }; }) ?? {};
   const { termLit: _t, ...rest } = x; void _t;
-  return { ...rest, stars, plays, xp: num(x.xp, 0, XP_MAX, true) ?? 0, masteredStars: num(x.masteredStars, 0, MASTERED_MAX, true) ?? 0, ...(isObj(x.termLit) ? { termLit } : {}) };
+  return { ...rest, stars: cleanInts(x.stars, 0, 3), plays, xp: num(x.xp, 0, XP_MAX, true) ?? 0, masteredStars: num(x.masteredStars, 0, MASTERED_MAX, true) ?? 0, ...(isObj(x.termLit) ? { termLit: cleanInts(x.termLit, 0, 20) } : {}) };
 }
-export function cleanUsage(x: unknown) {
-  if (!isObj(x)) return undefined; const out: Record<string, { used: number; bonus: number; wrap?: number; wrapTail?: number; spent?: number; capAt?: number; cancelled?: 1 }> = {};
-  for (const [d, v] of Object.entries(x)) { if (!isObj(v)) continue; const used = num(v.used, 0, DAY_SEC, true); if (used === undefined) continue; const wrap = num(v.wrap, 0, DAY_SEC, true); const wrapTail = num(v.wrapTail, 0, 180, true); const spent = num(v.spent, 0, DAY_SEC, true); const capAt = num(v.capAt, 0, DAY_SEC, true); out[d] = { used, bonus: num(v.bonus, 0, DAY_SEC, true) ?? 0, ...(wrap !== undefined ? { wrap } : {}), ...(wrapTail ? { wrapTail } : {}), ...(spent ? { spent } : {}), ...(capAt !== undefined && spent ? { capAt } : {}), ...(v.cancelled === 1 ? { cancelled: 1 as const } : {}) }; }   /* r16：capAt（取消加时时的今天上限）也保留 */
-  return out;
-}
-export function cleanSkills(x: unknown) {
-  if (!isObj(x)) return undefined; const out: R = {};
-  for (const [s, v] of Object.entries(x)) { if (!isObj(v)) continue; const level = num(v.level, 1, 5, true); if (level === undefined) continue; out[s] = { level, right: num(v.right, 0, 1000, true) ?? 0, wrong: num(v.wrong, 0, 1000, true) ?? 0, ...(v.locked === true ? { locked: true } : {}) }; }
-  return out;
-}
-/* r15.4.1 技术QA P4：时间戳最多到「现在」（以前夹到 2100-01-01，1e308 → 仍是未来时间） */
-const tsMax = () => Date.now();
-export function cleanFlags(x: unknown) { if (!isObj(x)) return undefined; const out: Record<string, number> = {}; for (const [k, v] of Object.entries(x)) { const n = num(v, 0, 1e6, true); if (n !== undefined) out[k] = n; } return out; }
-/** kv 一行：按键名清洗；返回 undefined 表示这一行丢掉 */
-export function cleanKv(k: string, v: unknown): unknown {
-  if (k.startsWith('progress:')) return cleanProgress(v);
-  if (k.startsWith('usage:')) return cleanUsage(v);
-  if (k.startsWith('skills:')) return cleanSkills(v);
-  if (k === 'flags') return cleanFlags(v);
-  if (k === 'profiles') return cleanProfiles(v);
-  /* r15.4.2 技术QA P2-1 / P3-3：备份里其余带数字 / 时间的键也全部清洗（清单见 BACKUP_NUMERIC_FIELDS） */
-  if (LOCK_KEYS.includes(k)) return clampLock(v, k) ?? undefined;
-  if (k === 'backupSnoozeUntil') return num(v, 0, Date.now() + SNOOZE_MAX_MS, true);
-  if (k === 'lastBackupAt') return num(v, 0, tsMax(), true);
-  if (k === 'settings') return cleanSettings(v);
-  if (k === 'clock') return cleanClock(v);
-  if (k.startsWith('rollup:')) return cleanRollup(v);
-  if (k === PIN_MARK_K) return v === 1 || v === true || v === '1' ? 1 : undefined;
-  if (k === 'snapshot:last' || k.startsWith('corrupt:')) return undefined;   // 设备本地的撤销快照 / 损坏备份：不从备份带进来（恢复完会重写快照）
-  return v;
-}
-const LOCK_KEYS = [LK_PIN, LK_HINT, LK_REC, LK_CANCEL, LK_IMPORT]; const PIN_MARK_K = 'zy.pinEverSet';
-export const SNOOZE_MAX_MS = 30 * 864e5;   // 「该备份啦」稍后提醒：最多推迟 30 天（家长页点「稍后」是 7 天）
-const NET_SKEW_MS = 864e5;
-export function cleanHint(x: unknown): { q: string; a: string } | undefined {
-  if (!isObj(x) || typeof x.q !== 'string' || !x.q.trim() || typeof x.a !== 'string' || !x.a) return undefined;
-  return { q: x.q, a: x.a };
-}
-export function cleanSettings(x: unknown) {
-  if (!isObj(x)) return undefined; const o: R = { ...x }; const now = Date.now();
-  if ('volume' in o) { const v = num(o.volume, 0, 1); if (v === undefined) delete o.volume; else o.volume = v; }
-  if ('pinResetDoneAt' in o) { const v = num(o.pinResetDoneAt, 0, now, true); if (v === undefined) delete o.pinResetDoneAt; else o.pinResetDoneAt = v; }
-  if ('pinReset' in o) { const r = cleanPendingReset(o.pinReset); if (r === undefined) delete o.pinReset; else o.pinReset = r; }
-  if ('pinHint' in o) { const h = cleanHint(o.pinHint); if (h) o.pinHint = h; else delete o.pinHint; }
-  for (const k of ['pinHash', 'pinRec']) if (k in o && (typeof o[k] !== 'string' || !o[k])) delete o[k];
-  return o;
-}
-/** 等待中的密码重设：requestedAt ≤ now；effectiveAt ∈ [requestedAt, now + 72 小时]（显示用；真正到期按 openTotal 等计时）；其余计时字段夹到合理范围 */
-export function cleanPendingReset(x: unknown) {
-  if (!isObj(x)) return undefined; const now = Date.now();
+export const cleanUsage = (x: unknown) => mapObj(x, v => {
+  if (!isObj(v)) return undefined;
+  const d = (k: string, hi = DAY_SEC) => num(v[k], 0, hi, true), used = d('used'); if (used === undefined) return undefined;
+  const wrap = d('wrap'), wrapTail = d('wrapTail', 180), spent = d('spent'), capAt = d('capAt');
+  return { used, bonus: d('bonus') ?? 0, ...(wrap !== undefined ? { wrap } : {}), ...(wrapTail ? { wrapTail } : {}), ...(spent ? { spent } : {}), ...(capAt !== undefined && spent ? { capAt } : {}), ...(v.cancelled === 1 ? { cancelled: 1 as const } : {}) };
+});
+export const cleanSkills = (x: unknown) => mapObj(x, v => {
+  if (!isObj(v)) return undefined; const level = num(v.level, 1, 5, true);
+  return level === undefined ? undefined : { level, right: num(v.right, 0, 1000, true) ?? 0, wrong: num(v.wrong, 0, 1000, true) ?? 0, ...(v.locked === true ? { locked: true } : {}) };
+});
+export const cleanFlags = (x: unknown) => mapObj(x, v => num(v, 0, 1e6, true));
+export const cleanLimitMin = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? (v === 0 ? 0 : Math.min(LIMIT_MAX, Math.max(LIMIT_MIN, Math.round(v)))) : undefined;
+export const cleanProfiles = (x: unknown) => !Array.isArray(x) ? x : x.map(p => {
+  if (!isObj(p)) return p;
+  const { electives: el, limit: rl, pinHint: rph, pinVault: rpv, ...rest } = p, e = cleanElectives(el), ph = cleanHint(rph);
+  const lim = isObj(rl) ? Object.fromEntries((['weekday', 'weekend'] as const).flatMap(k => { const n = cleanLimitMin(rl[k]); return n === undefined ? [] : [[k, n]]; })) : undefined;
+  const pvh = isObj(rpv) ? cleanHint(rpv.pinHint) : undefined;
+  const pv = isObj(rpv) && typeof rpv.pinHash === 'string' && rpv.pinHash ? { pinHash: rpv.pinHash, ...(pvh ? { pinHint: pvh } : {}), ...(typeof rpv.recHash === 'string' && rpv.recHash ? { recHash: rpv.recHash } : {}) } : undefined;
+  return { ...rest, ...(lim ? { limit: lim } : {}), ...(e ? { electives: e } : {}), ...(ph ? { pinHint: ph } : {}), ...(pv ? { pinVault: pv } : {}) };
+});
+export function cleanPendingReset(x: unknown, now = Date.now()) {
+  if (!isObj(x)) return undefined;
   const requestedAt = num(x.requestedAt, 0, now, true); if (requestedAt === undefined) return undefined;
-  const o: R = { ...x, requestedAt, effectiveAt: num(x.effectiveAt, requestedAt, now + RESET_DELAY_MS, true) ?? requestedAt + RESET_DELAY_MS };
-  for (const [k, hi] of [['netReq', now + NET_SKEW_MS], ['netLast', now + NET_SKEW_MS], ['lastWall', now], ['observed', RESET_DELAY_MS * 10], ['openTotal', RESET_DELAY_MS * 10], ['sessionOpen', RESET_DELAY_MS * 10], ['gapUsed', RESET_DELAY_MS * 10]] as [string, number][])
-    if (k in o) { const v = num(o[k], 0, hi, true); if (v === undefined) delete o[k]; else o[k] = v; }
+  const o: R = { ...x, requestedAt, effectiveAt: num(x.effectiveAt, requestedAt, now + RESET_DELAY_MS, true) ?? requestedAt + RESET_DELAY_MS }, cap = RESET_DELAY_MS * 10;
+  clampFields(o, [['netReq', now + NET_SKEW_MS], ['netLast', now + NET_SKEW_MS], ['lastWall', now], ['observed', cap], ['openTotal', cap], ['sessionOpen', cap], ['gapUsed', cap]]);
   if ('days' in o && !(Array.isArray(o.days) && o.days.every(d => typeof d === 'string'))) delete o.days;
   return o;
 }
-/** 时钟守卫：maxSeen / lockedAt / staleReset ≤ now（覆盖恢复保留本机 clock；合并也保留本机，这里兜底） */
-export function cleanClock(x: unknown) {
-  if (!isObj(x)) return undefined; const now = Date.now(); const maxSeen = num(x.maxSeen, 0, now, true); if (maxSeen === undefined) return undefined;
-  const o: R = { maxSeen, locked: x.locked === true };
-  for (const k of ['lockedAt', 'staleReset']) { const v = num(x[k], 0, now, true); if (v !== undefined) o[k] = v; }
+export function cleanSettings(x: unknown, now = Date.now()) {
+  if (!isObj(x)) return undefined; const o: R = { ...x };
+  clampFields(o, [['volume', 1, false], ['pinResetDoneAt', now]]);
+  for (const [k, v] of [['pinReset', cleanPendingReset(o.pinReset, now)], ['pinHint', cleanHint(o.pinHint)]] as const) if (k in o) { if (v === undefined) delete o[k]; else o[k] = v; }
+  for (const k of ['pinHash', 'pinRec']) if (k in o && (typeof o[k] !== 'string' || !o[k])) delete o[k];
   return o;
 }
-/** 答题月汇总：每格 n / ok 是 0–1e6 的整数，ok ≤ n */
-export function cleanRollup(x: unknown) {
-  if (!isObj(x)) return undefined; const out: Record<string, Record<string, { n: number; ok: number }>> = {};
-  for (const [m, subs] of Object.entries(x)) { if (!/^\d{4}-\d{2}$/.test(m) || !isObj(subs)) continue; const o: Record<string, { n: number; ok: number }> = {};
-    for (const [sub, c] of Object.entries(subs)) { if (!isObj(c)) continue; const n = num(c.n, 0, 1e6, true); if (n === undefined) continue; o[sub] = { n, ok: Math.min(n, num(c.ok, 0, 1e6, true) ?? 0) }; }
-    out[m] = o; }
-  return out;
+export function cleanClock(x: unknown, maxTs = Date.now()) {
+  if (!isObj(x)) return undefined; const maxSeen = num(x.maxSeen, 0, maxTs, true); if (maxSeen === undefined) return undefined;
+  const o: R = { maxSeen, locked: x.locked === true };
+  for (const k of ['lockedAt', 'staleReset']) { const v = num(x[k], 0, maxTs, true); if (v !== undefined) o[k] = v; }
+  return o;
 }
-/** r15.4.2：备份里所有数字 / 时间字段和清洗规则（报告与测试用这张表） */
-export const BACKUP_NUMERIC_FIELDS: [string, string][] = [
-  ['progress:<档案>.stars.*', '0–3 整数'], ['progress:<档案>.plays.*.count', '0–999 整数'], ['progress:<档案>.xp', `0–${XP_MAX}`], ['progress:<档案>.masteredStars', `0–${MASTERED_MAX}`],
-  ['usage:<档案>.<日期>.used / bonus / wrap', '0–86400 秒整数'], ['usage:<档案>.<日期>.wrapTail', '0–180 秒'], ['usage:<档案>.<日期>.spent', '0–86400 秒整数'], ['skills:<档案>.*.level', '1–5'], ['skills:<档案>.*.right / wrong', '0–1000'],
-  ['flags.*（标错次数）', '0–1000000 整数'], ['profiles[].limit.weekday / weekend', '5–240 分钟（0 = 旧版不限）'],
-  ['zy.pinLock', 'remain 0–15 分钟（长锁 24 小时）；until 现在–现在+最长；seenAt ≤ 现在；fails 0–4；level 0–99'],
-  ['zy.hintLock / zy.recLock / zy.cancelLock / zy.importLock', 'remain 0–24 小时；until 现在–现在+24 小时；其余同上'],
-  ['backupSnoozeUntil', '0–现在+30 天'], ['lastBackupAt', '0–现在'],
-  ['settings.volume', '0–1'], ['settings.pinResetDoneAt', '0–现在'],
-  ['settings.pinReset.requestedAt', '0–现在'], ['settings.pinReset.effectiveAt', 'requestedAt–现在+72 小时'], ['settings.pinReset.netReq / netLast', '0–现在+1 天'], ['settings.pinReset.lastWall', '0–现在'], ['settings.pinReset.observed / openTotal / sessionOpen / gapUsed', '0–720 小时'],
-  ['clock.maxSeen / lockedAt / staleReset', '0–现在'], ['rollup:<档案>.<月>.<科目>.n / ok', '0–1e6 整数，ok ≤ n'],
-  ['answers[].at', '0–现在'], ['wrong[].box', '1–3'], ['wrong[].wrongCount', '0–1e4'], ['wrong[].addedAt / updatedAt', '0–现在'],
-  ['snapshot:last / corrupt:*', '不从备份带入'], ['zy.pinEverSet', '只能是 1'],
-];
-/* r15.4 技术QA P2-2：档案每日时长 limit 按家长页能设的范围夹（5–240 分钟；0 是旧版「不限」写法，留给 repairProfile 迁移）；
-   不是有限数的删掉，读的时候 repairProfile 补年级默认值 */
-export const LIMIT_MIN = 5, LIMIT_MAX = 240;
-export function cleanLimitMin(v: unknown): number | undefined { if (typeof v !== 'number' || !Number.isFinite(v)) return undefined; if (v === 0) return 0; return Math.min(LIMIT_MAX, Math.max(LIMIT_MIN, Math.round(v))); }
-export function cleanProfiles(x: unknown) {
-  if (!Array.isArray(x)) return x;
-  return x.map(p => { if (!isObj(p)) return p;
-    const { electives: el, limit: rawLim, pinHint: rawPh, pinVault: rawPv, ...rest } = p; const e = cleanElectives(el);   // r16.1：选科
-    const ph = cleanHint(rawPh);
-    let lim: R | undefined;
-    if (isObj(rawLim)) { lim = {}; for (const k of ['weekday', 'weekend']) { const n = cleanLimitMin(rawLim[k]); if (n !== undefined) lim[k] = n; } }
-    let pv: R | undefined;
-    if (isObj(rawPv) && typeof rawPv.pinHash === 'string' && rawPv.pinHash) {
-      const h = cleanHint(rawPv.pinHint);
-      pv = { pinHash: rawPv.pinHash, ...(h ? { pinHint: h } : {}), ...(typeof rawPv.recHash === 'string' && rawPv.recHash ? { recHash: rawPv.recHash } : {}) };
-    }
-    return { ...rest, ...(lim ? { limit: lim } : {}), ...(e ? { electives: e } : {}), ...(ph ? { pinHint: ph } : {}), ...(pv ? { pinVault: pv } : {}) }; });
+export const cleanRollup = (x: unknown) => mapObj(x, (subs, m) => /^\d{4}-\d{2}$/.test(m) ? mapObj(subs, c => {
+  if (!isObj(c)) return undefined; const n = num(c.n, 0, 1e6, true); return n === undefined ? undefined : { n, ok: Math.min(n, num(c.ok, 0, 1e6, true) ?? 0) };
+}) : undefined);
+const PRE_CLEAN: Record<string, (v: unknown) => unknown> = { progress: cleanProgress, usage: cleanUsage, skills: cleanSkills, rollup: cleanRollup };
+const KEY_CLEAN: Record<string, (v: unknown, now: number) => unknown> = {
+  flags: cleanFlags, profiles: cleanProfiles, settings: cleanSettings, clock: cleanClock,
+  backupSnoozeUntil: (v, now) => num(v, 0, now + SNOOZE_MAX_MS, true), lastBackupAt: (v, now) => num(v, 0, now, true),
+  [PIN_MARK]: v => (v === 1 || v === true || v === '1' ? 1 : undefined),
+};
+export function cleanKv(k: string, v: unknown, now = Date.now()): unknown {
+  const ci = k.indexOf(':');
+  if (ci > 0) { const fn = PRE_CLEAN[k.slice(0, ci)]; return fn ? fn(v) : (k === 'snapshot:last' || k.startsWith('corrupt:') ? undefined : v); }
+  return KEY_CLEAN[k] ? KEY_CLEAN[k](v, now) : LOCK_KEYS_ALL.includes(k) ? (clampLock(v, k, now) ?? undefined) : v;
 }
-export function cleanAnswer(v: unknown) { if (!isObj(v)) return undefined; const at = num(v.at, 0, tsMax(), true); return at === undefined ? undefined : { ...v, at, correct: v.correct === true }; }
-export function cleanWrong(v: unknown) {
-  if (!isObj(v)) return undefined; const box = num(v.box, 1, 3, true) ?? 1;
-  return { ...v, box, wrongCount: num(v.wrongCount, 0, 1e4, true) ?? 1, addedAt: num(v.addedAt, 0, tsMax(), true) ?? 0, updatedAt: num(v.updatedAt, 0, tsMax(), true) ?? 0, due: typeof v.due === 'string' ? v.due : '' };
-}
-/** r15.4 技术QA P2-1：覆盖恢复、撤销恢复、合并共用这一个清洗（以前合并没走，错题本出现「第 NaN 盒」） */
+export const cleanAnswer = (v: unknown, now = Date.now()) => {
+  if (!isObj(v)) return undefined; const at = num(v.at, 0, now, true); if (at === undefined) return undefined;
+  return at === v.at && typeof v.correct === 'boolean' ? v : { ...v, at, correct: v.correct === true };
+};
+export const cleanWrong = (v: unknown, now = Date.now()) => {
+  if (!isObj(v)) return undefined;
+  const box = num(v.box, 1, 3, true) ?? 1, wrongCount = num(v.wrongCount, 0, 1e4, true) ?? 1, addedAt = num(v.addedAt, 0, now, true) ?? 0, updatedAt = num(v.updatedAt, 0, now, true) ?? 0;
+  return box === v.box && wrongCount === v.wrongCount && addedAt === v.addedAt && updatedAt === v.updatedAt && typeof v.due === 'string' ? v : { ...v, box, wrongCount, addedAt, updatedAt, due: typeof v.due === 'string' ? v.due : '' };
+};
 export function sanitizeData<T extends { kv?: unknown; answers?: unknown; wrong?: unknown }>(c: T): T {
-  const kv = Array.isArray(c.kv) ? (c.kv as [string, unknown][]).map(([k, v]): [string, unknown] => [k, cleanKv(k, v)]).filter(([, v]) => v !== undefined) : [];
-  const answers = Array.isArray(c.answers) ? (c.answers as [unknown, unknown][]).map(([k, v]): [unknown, unknown] => [k, cleanAnswer(v)]).filter(([, v]) => v !== undefined) : [];
-  const wrong = Array.isArray(c.wrong) ? (c.wrong as unknown[]).map(cleanWrong).filter(v => v !== undefined) : [];
+  const now = Date.now(), kv: [string, unknown][] = [], answers: [unknown, unknown][] = [], wrong: unknown[] = [];
+  if (Array.isArray(c.kv)) for (let i = 0; i < c.kv.length; i++) { const r = c.kv[i] as [string, unknown], cv = cleanKv(r[0], r[1], now); if (cv !== undefined) kv.push(cv === r[1] ? r : [r[0], cv]); }
+  if (Array.isArray(c.answers)) for (let i = 0; i < c.answers.length; i++) { const r = c.answers[i] as [unknown, unknown], cv = cleanAnswer(r[1], now); if (cv !== undefined) answers.push(cv === r[1] ? r : [r[0], cv]); }
+  if (Array.isArray(c.wrong)) for (let i = 0; i < c.wrong.length; i++) { const cv = cleanWrong(c.wrong[i], now); if (cv !== undefined) wrong.push(cv); }
   return { ...c, kv, answers, wrong };
 }
+export const BACKUP_NUMERIC_FIELDS: [string, string][] = [
+  ['progress:<档案>.stars/plays/xp/masteredStars / usage:<档案> / skills:<档案> / flags.* / profiles[].limit', `0–3/0–999/0–${XP_MAX}/0–${MASTERED_MAX}/0–86400/1–5/0–1e6/5–240`],
+  ['zy.pinLock / zy.hintLock / zy.recLock / zy.cancelLock / zy.importLock / backupSnoozeUntil / lastBackupAt', '0–15分/24小时 / 0–现在+30天'],
+  ['settings.volume / pinReset / clock / rollup / answers / wrong / snapshot:last / corrupt:* / zy.pinEverSet', '0–1 / ≤现在+72小时 / box 1–3'],
+];
