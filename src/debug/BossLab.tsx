@@ -4,6 +4,7 @@ import { PROFILE_GRADES, bandConfig } from '../game/grades';
 import { roundModeOf } from '../game/rounds';
 import { toCSV, logFileName, type BossLog } from '../game/bossLog';
 import { TIP_KEYS } from '../ui/rules';
+import { downloadFile } from '../ui/common';
 import { RoundBattle } from '../ui/RoundBattle';
 import { listBosses, simBoss, batch, batchCSV, bossQuestions, charsFor, seeded, type BossRow, type BatchStat, type CardPlan } from './bossLabSim';
 
@@ -13,7 +14,6 @@ interface Fight { row: BossRow; qs: Question[]; extra: Question[]; lab: { rng: (
 const win = () => window as unknown as W;
 export const LAB_GRADES = PROFILE_GRADES.filter(g => !!roundModeOf(bandConfig(g).band));
 const S = { box: { position: 'fixed', inset: 0, zIndex: 90, background: 'rgba(16,20,40,.97)', color: '#fff', overflow: 'auto', padding: 12, fontSize: 13, textAlign: 'left' }, btn: { padding: '2px 8px', fontSize: 12, margin: '0 2px', minHeight: 0 }, row: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', margin: '4px 0' } } as const;
-const dl = (name: string, body: string, type: string) => { const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([body], { type })), download: name }); a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
 const fname = (row: BossRow) => row.level.id.replace(/[^\w\u4e00-\u9fff-]+/g, '_');
 const allTips = Object.fromEntries([...TIP_KEYS, 'betHint'].map(k => [k, true]));
 export const summaryText = ({ summary: s }: BossLog) =>
@@ -60,8 +60,9 @@ const Sel = ({ label, id, value, onChange, options }: { label: string; id: strin
 const Num = ({ label, id, value, min, max, step, onChange }: { label: string; id: string; value: number; min: number; max?: number; step?: number; onChange: (n: number) => void }) =>
   <label>{label} <input data-testid={'bosslab-' + id} type="number" min={min} max={max} step={step} value={value} style={{ width: 60 }} onChange={e => onChange(Math.max(min, max != null ? Math.min(max, Number(e.target.value)) : Number(e.target.value)))} /></label>;
 
-export default function BossLab({ qsOf }: { qsOf: (g: GradeKey) => Question[] }) {
+export default function BossLab({ qsOf, onEnsureAll }: { qsOf: (g: GradeKey) => Question[]; onEnsureAll?: () => void }) {
   const [open, setOpen] = useState(() => location.hash === '#bosslab' || /[?&]zytest=1\b/.test(location.search));
+  useEffect(() => { if (open) onEnsureAll?.(); }, [open, onEnsureAll]);
   const [grade, setGrade] = useState<GradeKey>('11'), [subj, setSubj] = useState('数学'), [charId, setCharId] = useState(''), [major, setMajor] = useState('');
   const [card, setCard] = useState<'manual' | CardPlan>('std'), [wager, setWager] = useState(false), [auto, setAuto] = useState<Auto>('auto');
   const [p, setP] = useState(1), [seed, setSeed] = useState(1), [n, setN] = useState(20);
@@ -103,8 +104,8 @@ export default function BossLab({ qsOf }: { qsOf: (g: GradeKey) => Question[] })
         <Num label="种子" id="seed" value={seed} min={1} onChange={v => setSeed(Math.floor(v) || 1)} />
         <Num label="N" id="n" value={n} min={1} max={500} onChange={v => setN(Math.floor(v) || 1)} />
       </div>
-      {last && <div data-testid="bosslab-result" style={{ background: '#2b3a78', padding: 8, borderRadius: 6, margin: '6px 0' }}><div><b>{last.row.name}</b> {last.row.level.id} · {last.how}</div><div data-testid="bosslab-summary">{summaryText(last.log)}</div><button style={S.btn} data-testid="bosslab-export-json" onClick={() => dl(logFileName(grade, fname(last.row), 'json'), JSON.stringify(last.log, null, 1), 'application/json')}>导出 JSON</button><button style={S.btn} data-testid="bosslab-export-csv" onClick={() => dl(logFileName(grade, fname(last.row), 'csv'), '\ufeff' + toCSV(last.log.rounds), 'text/csv')}>导出 CSV</button></div>}
-      {bat && <div data-testid="bosslab-batch-result" style={{ background: '#3a2b78', padding: 8, borderRadius: 6, margin: '6px 0' }}><div><b>{bat.row.name}</b> 批量 {bat.b.n} 场（种子 1..{bat.b.n}）：击杀 {bat.b.kills} 场 · 答对击杀 均值 <b data-testid="bosslab-batch-mean">{bat.b.mean ?? '-'}</b> 中位数 {bat.b.median ?? '-'} 最大 {bat.b.max ?? '-'} 最小 {bat.b.min ?? '-'}</div><button style={S.btn} data-testid="bosslab-batch-csv" onClick={() => dl(logFileName(grade, fname(bat.row) + '_批量' + bat.b.n, 'csv'), '\ufeff' + batchCSV(bat.b), 'text/csv')}>导出汇总 CSV</button></div>}
+      {last && <div data-testid="bosslab-result" style={{ background: '#2b3a78', padding: 8, borderRadius: 6, margin: '6px 0' }}><div><b>{last.row.name}</b> {last.row.level.id} · {last.how}</div><div data-testid="bosslab-summary">{summaryText(last.log)}</div><button style={S.btn} data-testid="bosslab-export-json" onClick={() => downloadFile(logFileName(grade, fname(last.row), 'json'), JSON.stringify(last.log, null, 1), 'application/json')}>导出 JSON</button><button style={S.btn} data-testid="bosslab-export-csv" onClick={() => downloadFile(logFileName(grade, fname(last.row), 'csv'), '\ufeff' + toCSV(last.log.rounds), 'text/csv')}>导出 CSV</button></div>}
+      {bat && <div data-testid="bosslab-batch-result" style={{ background: '#3a2b78', padding: 8, borderRadius: 6, margin: '6px 0' }}><div><b>{bat.row.name}</b> 批量 {bat.b.n} 场（种子 1..{bat.b.n}）：击杀 {bat.b.kills} 场 · 答对击杀 均值 <b data-testid="bosslab-batch-mean">{bat.b.mean ?? '-'}</b> 中位数 {bat.b.median ?? '-'} 最大 {bat.b.max ?? '-'} 最小 {bat.b.min ?? '-'}</div><button style={S.btn} data-testid="bosslab-batch-csv" onClick={() => downloadFile(logFileName(grade, fname(bat.row) + '_批量' + bat.b.n, 'csv'), '\ufeff' + batchCSV(bat.b), 'text/csv')}>导出汇总 CSV</button></div>}
       <table data-testid="bosslab-list" style={{ borderCollapse: 'collapse', width: '100%' }}><thead><tr style={{ opacity: .7 }}><th>科目</th><th>册别</th><th>章</th><th>Boss</th><th>关卡 id</th><th>题池</th><th>血量（阶段）</th><th /></tr></thead>
         <tbody>{shown.map((r, i) => <tr key={r.id} data-testid={'bosslab-row-' + i} data-level={r.id} style={{ borderTop: '1px solid #445' }}><td>{r.subject}</td><td>{r.volume}</td><td>{r.unit}</td><td data-testid="bosslab-name">{r.name}</td><td style={{ opacity: .7 }}>{r.id}</td><td>{r.pool}{r.bossOnly ? `（Boss 题 ${r.bossOnly}）` : ''}</td><td>{r.hp}{r.phases.length > 1 ? `（${r.phases.join(' + ')}）` : ''}</td><td style={{ whiteSpace: 'nowrap' }}><button style={S.btn} data-testid="bosslab-enter" onClick={() => enter(r)}>进入</button><button style={S.btn} data-testid="bosslab-sim" onClick={() => show(r, simBoss(r, qs, { ...opts(), seed }), `模拟 · 种子 ${seed} · p=${opts().p}`)}>模拟</button><button style={S.btn} data-testid="bosslab-batch" onClick={() => setBat({ row: r, b: batch(r, qs, n, opts()) })}>批量 {n}</button></td></tr>)}</tbody></table>
       {!shown.length && <p data-testid="bosslab-empty">这个年级{subj ? ` / ${subj}` : ''}没有 Boss（或题库还没载入）。</p>}

@@ -5,6 +5,7 @@ import { exportAll, importAll, currentPin } from './db';
 import { verifyPin, loadLock, saveLock, nextLock, lockLeft, LK_PIN } from './game/pin';
 import { logErr, installErrLog } from './navLog';
 import { setupSW, logReload } from './swUpdate';
+import { downloadFile } from './ui/common';
 
 setupSW();
 installErrLog();
@@ -22,10 +23,8 @@ async function rescue(kind: 'export' | 'restore') {
     if (!ok) return alert('密码不对');
   }
   if (kind === 'export') {
-    let url = ''; const a = Object.assign(document.createElement('a'), { download: '知识勇者_原始数据.json' });
-    try { url = URL.createObjectURL(new Blob([JSON.stringify(await exportAll())], { type: 'application/json' })); a.href = url; document.body.appendChild(a); a.click(); }
+    try { downloadFile('知识勇者_原始数据.json', JSON.stringify(await exportAll())); }
     catch (e) { alert('导出失败：' + (e as Error).message); }
-    finally { a.remove(); if (url) setTimeout(() => URL.revokeObjectURL(url), 1000); }
     return;
   }
   const inp = Object.assign(document.createElement('input'), { type: 'file', accept: '.json' });

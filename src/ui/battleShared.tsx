@@ -2,7 +2,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { Tex } from '../Tex';
 import { QImage } from './QImage';
-import { Keypad, Modal, TEST_DOM } from './common';
+import { Keypad, Modal, ReduceToggle, Sprite, TEST_DOM } from './common';
 import { choicesOf, correctText, type Option, type Question } from '../game/questions';
 import type { BandConfig, LevelKind } from '../game/grades';
 import { MONSTERS } from '../game/balance';
@@ -15,7 +15,7 @@ import { speak, isSpeaking } from '../tts';
 import { Director } from '../fx/director';
 import { loadCharAnims, loadMonsterAnims, SheetPlayer, SUBJECT_FX } from '../fx/sheets';
 import { preloadSkillArt } from '../fx/skillFx';
-import { appReduceMotion, setAppReduceMotion, sleep } from '../fx/motion';
+import { sleep } from '../fx/motion';
 import { setBattlePaused, rotateLock, isInactive } from '../runtimeFlags';
 import type { TermNo } from '../game/kinderTerm';
 
@@ -39,13 +39,10 @@ export const isModalOpen = () => !!document.querySelector('.modal-back, [role="d
 export const ansAttr = (q: Question) => __TEST_HOOKS__ && (window as unknown as { __zyTest?: boolean }).__zyTest ? { 'data-ans': q.answer[0] } : {};
 export const monPrefix = (kind: LevelKind) => kind === 'boss' ? '👑 ' : kind === 'elite' ? '⚡ ' : '';
 export const preloadQban = (id: string) => { for (const s of ['default', 'happy', 'mischief'] as const) new Image().src = qbanUrl(id, s); };
+export { HoldButton, ReduceToggle, Sprite } from './common';
 export function resolveMon(stats: 'std' | 'hs', kind: LevelKind, cfg: BandConfig, q0?: Question, unit?: string) {
   const mon0 = MONSTERS[stats][kind], skin = skinFor(q0?.subject, kind, cfg.band, unit ?? q0?.unit, { grade: q0?.grade, volume: q0?.volume });
   return { skin, mon: skin ? { ...mon0, name: skin.name, img: skin.img } : mon0 };
-}
-export function downloadBlob(name: string, body: string, type: string) {
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([body], { type })); a.download = name; a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 export function useTimers() {
   const ids = useRef<number[]>([]), clear = () => { for (const id of ids.current) clearTimeout(id); ids.current = []; };
@@ -216,11 +213,6 @@ export const BossCrown = () => (
     <circle cx="32" cy="26" r="4" fill="#e63946" /><circle cx="16" cy="29" r="3" fill="#4cc9f0" /><circle cx="48" cy="29" r="3" fill="#4cc9f0" />
   </svg>
 );
-export const Sprite = ({ c, className }: { c: Character; className?: string }) => <picture>{c.webp && <source srcSet={c.webp} type="image/webp" />}<img className={className} src={c.img} alt={c.name} draggable={false} /></picture>;
-export function ReduceToggle() {
-  const [on, setOn] = useState(appReduceMotion());
-  return <label className="toggle-line"><input type="checkbox" data-testid="reduce-motion" checked={on} onChange={e => { setAppReduceMotion(e.target.checked); setOn(e.target.checked); }} /> 减少动画（不晃屏、不冲刺）</label>;
-}
 export const InfoModal = ({ title, okId, onClose, children }: { title: string; okId: string; onClose: () => void; children: ReactNode }) => <Modal onClose={onClose}><h2>{title}</h2>{children}<button className="btn" data-testid={okId} onClick={onClose}>知道了</button></Modal>;
 export function PauseOverlay({ onResume, onQuit }: { onResume: () => void; onQuit: () => void }) {
   const [confirm, setConfirm] = useState(false);
@@ -229,25 +221,6 @@ export function PauseOverlay({ onResume, onQuit }: { onResume: () => void; onQui
       <button className="btn xl-btn" data-testid="resume" onClick={() => { setConfirm(false); onResume(); }}>{confirm ? '继续玩' : '▶ 继续玩'}</button>
       <button className="btn ghost xl-btn" data-testid={confirm ? 'quit-confirm' : 'quit'} onClick={confirm ? onQuit : () => setConfirm(true)}>回地图</button>
     </div><ReduceToggle /></Modal>;
-}
-
-/** Long-press button: drives --p via ref/rAF with zero React re-renders during hold */
-export function HoldButton({ ms, onDone, children, className, label, testid, shortHint = '按住不放就能暂停' }: {
-  ms: number; onDone: () => void; children: ReactNode; className?: string; label: string; testid?: string; shortHint?: string;
-}) {
-  const btnRef = useRef<HTMLButtonElement>(null), r = useRef({ raf: 0, st: 0, ptrId: null as number | null, done: false, hintT: 0 }).current, [hint, setHint] = useState(false);
-  const stop = () => { cancelAnimationFrame(r.raf); r.raf = 0; btnRef.current?.style.setProperty('--p', '0'); };
-  useEffect(() => () => { cancelAnimationFrame(r.raf); clearTimeout(r.hintT); }, []);
-  const endHold = (e: React.PointerEvent, checkShort: boolean) => {
-    if (r.ptrId !== null && e.pointerId !== r.ptrId) return;
-    r.ptrId = null; const held = r.st ? performance.now() - r.st : 0, was = r.done; stop(); r.st = 0;
-    if (checkShort && !was && held > 0 && held < ms) { speak(shortHint); setHint(true); clearTimeout(r.hintT); r.hintT = window.setTimeout(() => setHint(false), 1800); }
-  };
-  const tick = () => { const v = Math.min(1, (performance.now() - r.st) / ms); btnRef.current?.style.setProperty('--p', String(v)); if (v >= 1) { r.done = true; r.ptrId = null; stop(); onDone(); } else r.raf = requestAnimationFrame(tick); };
-  return <button ref={btnRef} className={`${className ?? ''} hold`} aria-label={label} data-testid={testid} style={{ ['--p' as string]: 0 }}
-    onPointerDown={e => { if (r.ptrId !== null) return; r.ptrId = e.pointerId; r.done = false; r.st = performance.now(); r.raf = requestAnimationFrame(tick); }}
-    onPointerUp={e => endHold(e, true)} onPointerLeave={e => endHold(e, false)} onPointerCancel={e => endHold(e, false)}
-    onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') onDone(); }}><span className="hold-ring" aria-hidden />{children}{hint && <span className="hold-hint" data-testid="hold-hint">{shortHint}</span>}</button>;
 }
 
 /** Shared single-choice / TF / multi-select / Keypad answer input */

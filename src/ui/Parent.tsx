@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type InputHTMLAttributes, type Re
 import { backupVault } from '../game/backupPin';
 import { ALL_SUBJECTS, ELECTIVE_FIRST, ELECTIVE_SECOND, electivesValid, isAllSubjects, needsElectives, electivesLabel, ELECT_UPGRADE_HINT, type Electives } from '../game/electives';
 import { logReload } from '../swUpdate';
-import { ReduceToggle } from './Battle';
 import { prefetchAll } from '../fx/sheets';
 import { offlineStatus, onOffline, voiceStatus, onVoiceStatus, cacheVoiceForOffline } from '../offlineCache';
 import { BANK_VER, BANK_RELEASE, questionsOfGrade, type BankState, type SupRow } from '../bankStore';
@@ -12,7 +11,7 @@ import { toggleVol as toggleVolS, toggleAllVols, volsValid, learnedCount } from 
 import { AVATARS, effLimit, MIN_LIMIT, newProfile, repairProfile, type Profile, type Settings } from '../state';
 import { STAR_RULES_K, starRulesFor, STAR_NOTE } from '../game/levels';
 import { K_NOSTAR_TEXT, K_AGAIN_TEXT, validPin, remainingSec, limitMinutes, addBonus, cancelBonus, bonusUsedSec, cancelPreview, bonusAllSpent, splitUsed, fmtMS, effBonus, SPENT_LINE, cancelLeftLine, fmtDur, type Usage, type DayUsage } from '../game/playtime';
-import { Modal, PinPad, HoldButton, downloadFile, fmtMin, NameCount, NAME_MAX, pasteTooLong } from './common';
+import { Modal, PinPad, HoldButton, ReduceToggle, downloadFile, fmtMin, NameCount, NAME_MAX, pasteTooLong } from './common';
 import { GRADE_LABEL, loadBank, countStatuses, isPlayableStatus, qRev, sameAsBuiltin, exportQuestion, type Bank, type GradeKey, type Question } from '../game/questions';
 import { csvToQuestions, toCSV } from '../game/csv';
 import { PROFILE_GRADES, bandConfig, bandOf } from '../game/grades';

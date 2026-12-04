@@ -59,13 +59,14 @@ export async function fetchBuiltinBanks(o: { base: string; ver: string; release:
   for (const g of grades) if (raws[g] !== undefined) { try { builtin[g] = loadBank(raws[g], `bank_${g}.json`); } catch (e) { console.warn('题库解析失败', g, e); } }
   return { builtin, stale, refetched: refetched.sort(), offline };
 }
-export async function loadBankGrades(grades: GradeKey[], prev?: BankState, opts?: { onProgress?: (done: number, total: number) => void }): Promise<BankState> {
+export async function loadBankGrades(grades: GradeKey[], prev?: BankState, opts?: { onProgress?: (done: number, total: number) => void; refreshImported?: boolean }): Promise<BankState> {
   const missing = grades.filter(g => !prev?.builtin[g]);
-  if (!missing.length && prev) { opts?.onProgress?.(grades.length, grades.length); return prev; }
-  const builtin: Record<string, Bank> = { ...(prev?.builtin ?? {}) };
-  if (missing.length) Object.assign(builtin, (await fetchBuiltinBanks({ base: import.meta.env.BASE_URL, ver: BANK_VER, release: BANK_RELEASE, grades: missing, onProgress: opts?.onProgress, log: logErr, timeoutMs: typeof navigator !== 'undefined' && navigator.serviceWorker?.controller ? 8000 : 0 })).builtin);
-  const allBuiltin: Question[] = [], byKey = new Map<string, Question>(), byGrade = new Map<GradeKey, Question[]>();
-  for (const g of BUILTIN_GRADES) if (builtin[g]) for (const q of builtin[g].all) allBuiltin.push(q);
+  if (!missing.length && prev && !opts?.refreshImported) { opts?.onProgress?.(grades.length, grades.length); return prev; }
+  const prevB = prev?.builtin ?? {};
+  const fetched = missing.length ? (await fetchBuiltinBanks({ base: import.meta.env.BASE_URL, ver: BANK_VER, release: BANK_RELEASE, grades: missing, onProgress: opts?.onProgress, log: logErr, timeoutMs: typeof navigator !== 'undefined' && navigator.serviceWorker?.controller ? 8000 : 0 })).builtin : {};
+  if (!missing.length) opts?.onProgress?.(grades.length, grades.length);
+  const builtin: Record<string, Bank> = {}, allBuiltin: Question[] = [], byKey = new Map<string, Question>(), byGrade = new Map<GradeKey, Question[]>();
+  for (const g of BUILTIN_GRADES) { const b = prevB[g] ?? fetched[g]; if (b) { builtin[g] = b; for (const q of b.all) allBuiltin.push(q); } }
   const vis = computeVisibility(allBuiltin);
   for (const q of allBuiltin) if (!isHiddenBy(vis, q)) byKey.set(q.key, q);
   const imp = await importedQuestions(), { bad, superseded, supList } = mergeImported(byKey, imp, vis);

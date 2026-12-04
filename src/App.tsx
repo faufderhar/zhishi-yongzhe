@@ -12,7 +12,7 @@ import { stageOf, needsGate, type StageId } from './game/stages';
 import { STORAGE_ERROR, deleteProfileData, compactAnswers, getKV, setKV, recordAnswer, wrongOf, putWrong, delWrong, answersOf } from './db';
 import { DESIGN } from './game/config';
 import { setAudioPrefs, unlockAudio, speak, registerPrompts, afterVoiceThen, setKinderSpeech } from './tts';
-import { loadAllBanks, questionsOfGrade, type BankState } from './bankStore';
+import { BUILTIN_GRADES, emptyBankState, loadBankGrades, questionsOfGrade, type BankState } from './bankStore';
 import { syncNewVolumes, volLabel } from './game/volumes';
 import { bandConfig, timePrefs } from './game/grades';
 import { withSemesters, termLevels, termQuestions, termResume, withTermLit, clearTermLit, TERM_GRADE, type TermNo } from './game/kinderTerm';
@@ -66,6 +66,7 @@ const readRun = (pid: string): RunRec | null => { const v = readLS<RunRec | null
 const writeRun = (pid: string, r: RunRec | null) => { if (!isInactive()) writeLS('zy-run-' + pid, r); };
 const readNav = (): Nav | null => { const v = readLS<Nav | null>(NAV_KEY, null); return v && typeof v.pid === 'string' && typeof v.at === 'number' ? v : null; };
 const writeNav = (n: Nav | null) => { if (!isInactive()) writeLS(NAV_KEY, n); };
+const gradesOfKeys = (keys: string[]) => [...new Set(keys.map(k => k.split(':')[0] as GradeKey).filter(g => BUILTIN_GRADES.includes(g)))];
 
 function useRefState<T>(init: T | (() => T)) {
   const [val, set0] = useState<T>(init), ref = useRef<T>(val);
@@ -104,7 +105,8 @@ export default function App() {
   const [clock, clockRef, setClock] = useRefState<S.ClockState>({ maxSeen: 0, locked: false });
 
   const [tabActive, setTabActive] = useState(isActiveTab), [booted, setBooted] = useState(false), [loadPct, setLoadPct] = useState(0);
-  const [bank, setBank] = useState<BankState | null>(null), [allSkills, setAllSkills] = useState<Record<string, Skills>>({});
+  const [bank, bankRef, setBank] = useRefState<BankState>(emptyBankState), [bankLoading, setBankLoading] = useState(false), [allBanksDone, setAllBanksDone] = useState(false);
+  const [allSkills, setAllSkills] = useState<Record<string, Skills>>({});
   const [recentRight, setRecentRight] = useState<Set<string>>(() => new Set()), [seenKeys, setSeenKeys] = useState<Set<string>>(() => new Set());
   const [flags, setFlags] = useState<Record<string, number>>({}), [chapterIdx, setChapterIdx] = useState(0), [portrait, setPortrait] = useState(false);
   const [exitNote, setExitNote] = useState<string>(), [storageErr, setStorageErr] = useState<string>(), [updateReady, setUpdateReady] = useState<null | (() => void)>(null);
@@ -115,8 +117,9 @@ export default function App() {
   const [ttsIssue, setTtsIssue] = useState<string | null>(null), [warn3, setWarn3] = useState(false), [warnMini, setWarnMini] = useState(false);
   const [graceCard, setGraceCard] = useState(false), [graceInit, setGraceInit] = useState(180), [resetCancelled, setResetCancelled] = useState(false), [pendingStart, setPendingStart] = useState<Level | null>(null);
 
-  const rt = useRef({ lastInput: 0, userGen: 0, pickGen: 0, progressPid: undefined as string | undefined, lastAns: undefined as { pid: string; q: Question } | undefined, mastered: 0, addedPid: undefined as string | undefined, restoring: false, compacted: false, warned: '', activeAns: '', settingsGen: 0, pendResumed: false, fxLoaded: false, exiting: false }).current;
+  const rt = useRef({ lastInput: 0, userGen: 0, pickGen: 0, progressPid: undefined as string | undefined, lastAns: undefined as { pid: string; q: Question } | undefined, mastered: 0, addedPid: undefined as string | undefined, restoring: false, compactedPids: new Set<string>(), warned: '', activeAns: '', settingsGen: 0, pendResumed: false, fxLoaded: false, exiting: false }).current;
   const graceMs = useRef<number | null>(null), graceSub = useRef<((sec: number) => void) | null>(null), cancelDoneT = useRef<number>(0);
+  const bankChain = useRef<Promise<void>>(Promise.resolve()), bankPending = useRef(0);
 
   const setScreen = useCallback((to: Screen, reason = '') => {
     const from = screenRef.current.s; logNav(from, to.s, reason || to.s);
@@ -126,7 +129,25 @@ export default function App() {
   }, [rt, screenRef, setScreen0]);
   const saveClock = useCallback((n: S.ClockState) => { setClock(n); void S.saveClock(n); }, [setClock]);
   const saveProgress = useCallback((id: string, nx: Progress) => { setProgress(nx); S.saveProgress(id, nx); }, [setProgress]);
-  const reloadBank = useCallback(async (_grades?: GradeKey[]) => { setBank(await loadAllBanks((d, t) => setLoadPct(Math.round(d / t * 100)))); }, []);
+  const ensureGrades = useCallback((grades: GradeKey[], opts?: { refreshImported?: boolean; trackPct?: boolean }) => {
+    if (!opts?.refreshImported && grades.every(g => bankRef.current.builtin[g])) return Promise.resolve();
+    bankPending.current++; setBankLoading(true);
+    const run = async () => {
+      try {
+        const prev = bankRef.current;
+        if (!opts?.refreshImported && grades.every(g => prev.builtin[g])) return;
+        setBank(await loadBankGrades(grades, prev, { refreshImported: opts?.refreshImported, onProgress: opts?.trackPct ? (d, t) => setLoadPct(Math.round(d / t * 100)) : undefined }));
+      } finally {
+        if (--bankPending.current <= 0) { bankPending.current = 0; setBankLoading(false); }
+      }
+    };
+    const p = bankChain.current.then(run, run);
+    bankChain.current = p;
+    return p;
+  }, [bankRef, setBank]);
+  const ensureAllBanks = useCallback((refreshImported = false) => ensureGrades(BUILTIN_GRADES, { refreshImported, trackPct: true }).finally(() => setAllBanksDone(true)), [ensureGrades]);
+  const reloadBank = useCallback((grades?: GradeKey[]) => grades ? ensureGrades(grades, { refreshImported: true }) : ensureAllBanks(true), [ensureAllBanks, ensureGrades]);
+  const openParent = useCallback(() => { void ensureAllBanks(); setScreen({ s: __DEV_NO_PIN__ ? 'parent' : 'gate' }); }, [ensureAllBanks, setScreen]);
   const stamp = (ps: Profile[], v: PinVault | null) => ps.map(x => { const { pinVault: _o, ...rest } = x; return v ? { ...rest, pinVault: v } : rest; });
   const syncProfiles = useCallback((ps: Profile[]) => { setProfilesState(ps); S.saveProfiles(ps); }, [setProfilesState]);
   const mirrorPin = useCallback((v: PinVault | null) => { writeLocal(v); void writeCache(v); const ps = stamp(profilesRef.current, v); if (JSON.stringify(ps) !== JSON.stringify(profilesRef.current)) syncProfiles(ps); }, [profilesRef, syncProfiles]);
@@ -204,7 +225,12 @@ export default function App() {
 
   useEffect(() => {
     (async () => {
-      const bankP = reloadBank();
+      const cause0 = launchCause(), nav = readNav();
+      const swReload = (() => { try { const v = sessionStorage.getItem('zy-sw-reload'); sessionStorage.removeItem('zy-sw-reload'); return !!v; } catch { return false; } })();
+      const beat0 = readLS<{ screen: string; at: number } | null>('zy.beat', null);
+      const inParent = !['navigate', 'restore', 'tab'].includes(cause0.kind) && !!beat0 && ['parent', 'gate', 'gate-grade'].includes(beat0.screen) && Date.now() - beat0.at < 30 * 60e3;
+      const mayRestore = !inParent && !!nav && Date.now() - nav.at < 2 * 3600e3 && nav.s !== 'profiles' && (swReload || (cause0.kind !== 'navigate' && Date.now() - nav.at < 30 * 60e3));
+      const bootBankP = mayRestore && nav.grade ? ensureGrades([nav.grade]) : null;
       const [st, ps, fl, ck] = await Promise.all([S.loadSettings(), S.loadProfiles(), S.loadFlags(), S.loadClock()]);
       const ck2 = S.checkClock(ck, Date.now());
       let st2 = st, ps2 = ps;
@@ -223,8 +249,7 @@ export default function App() {
       const rows = await Promise.all(ps2.map(async x => [x.id, await S.loadUsage(x.id), await S.loadSkills(x.id)] as const));
       if (ck2.staleReset) logErr('stale-clock', new Date(ck2.staleReset).toISOString());
       saveClock(ck2); setUsageAll(Object.fromEntries(rows.map(([id, u]) => [id, u]))); setAllSkills(Object.fromEntries(rows.map(([id, , s]) => [id, s])));
-      await bankP;
-      const cause0 = launchCause(); markAlive(); if (cause0.kind !== 'navigate') console.info('[zy] 启动原因', cause0);
+      markAlive(); if (cause0.kind !== 'navigate') console.info('[zy] 启动原因', cause0);
       const runs: Record<string, Interrupted> = {};
       for (const x of ps2) {
         const r = readRun(x.id), endAt = readLS<{ at: number } | null>('zy.lastEnd:' + x.id, null)?.at ?? 0;
@@ -235,18 +260,15 @@ export default function App() {
       setInterruptedAll(runs);
       const r0 = Object.values(runs)[0];
       if (r0) setExitNote(`有一关没有打完就离开了：${CAUSE_TEXT[r0.cause ?? 'navigate']}。点自己的头像进入地图可以看到详情。`);
-      const nav = readNav(), pp = nav && ps2.find(x => x.id === nav.pid);
-      const swReload = (() => { try { const v = sessionStorage.getItem('zy-sw-reload'); sessionStorage.removeItem('zy-sw-reload'); return !!v; } catch { return false; } })();
-      const beat0 = readLS<{ screen: string; at: number } | null>('zy.beat', null);
-      const inParent = !['navigate', 'restore', 'tab'].includes(cause0.kind) && !!beat0 && ['parent', 'gate', 'gate-grade'].includes(beat0.screen) && Date.now() - beat0.at < 30 * 60e3;
       if (inParent) setExitNote(parentReloadNote(cause0.kind));
-      const restore = !inParent && nav && pp && Date.now() - nav.at < 2 * 3600e3 && nav.s !== 'profiles' && (swReload || (cause0.kind !== 'navigate' && Date.now() - nav.at < 30 * 60e3)) ? { nav, pp } : null;
+      const pp = nav && ps2.find(x => x.id === nav.pid);
+      const restore = mayRestore && nav && pp ? { nav, pp } : null;
       const g0 = rt.userGen;
       if (restore) {
         rt.restoring = true;
         try {
-          await latest.current.pickProfile(restore.pp, true, 'restore');
           const g = restore.nav.grade && (__DEV_NO_PIN__ || !needsGate(restore.pp.grade, restore.nav.grade)) ? restore.nav.grade : restore.pp.grade;
+          await Promise.all([bootBankP, ensureGrades([g]), latest.current.pickProfile(restore.pp, true, 'restore')]);
           if (rt.userGen === g0 && ['map', 'battle', 'result', 'char', 'wrongbook', 'review', 'review-done', 'grade', 'stage'].includes(restore.nav.s)) latest.current.enterGrade(g, g === restore.pp.grade, restore.pp);
         } catch (e) { console.warn('[zy] 恢复位置失败', e); }
         rt.restoring = false;
@@ -254,7 +276,7 @@ export default function App() {
       if (screenRef.current.s === 'loading') setScreen({ s: 'profiles' }, 'startup');
       setBooted(true);
     })();
-  }, [mirrorPin, reloadBank, rt, saveClock, screenRef, setProfilesState, setScreen, setSettingsState, setUsageAll]);
+  }, [ensureGrades, mirrorPin, rt, saveClock, screenRef, setProfilesState, setScreen, setSettingsState, setUsageAll]);
 
   const interrupted = pid ? interruptedAll[pid] ?? null : null;
   const clearInterrupted = () => { if (pid) setInterruptedAll(m => { const n = { ...m }; delete n[pid]; return n; }); };
@@ -284,8 +306,15 @@ export default function App() {
   const wrongKeySet = useMemo(() => new Set(wrong.map(e => e.qkey)), [wrong]);
 
   useEffect(() => {
-    if (!bank || rt.compacted || !profiles.length) return; rt.compacted = true;
-    for (const pp of profiles) void compactAnswers(pp.id, r => bank.byKey.get(r.questionId)?.subject ?? '其他');
+    if (screen.s === 'parent' || (screen.s === 'gate' && !screen.next)) void ensureAllBanks();
+  }, [screen.s, screen.s === 'gate' ? screen.next : '', ensureAllBanks]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!profiles.length) return;
+    for (const pp of profiles) {
+      if (rt.compactedPids.has(pp.id) || !bank.builtin[pp.grade]) continue;
+      rt.compactedPids.add(pp.id);
+      void compactAnswers(pp.id, r => bank.byKey.get(r.questionId)?.subject ?? '其他');
+    }
   }, [bank, profiles, rt]);
   useEffect(() => {
     if ((screen.s !== 'map' && screen.s !== 'battle') || !cfg) return;
@@ -324,15 +353,17 @@ export default function App() {
   useEffect(() => {
     if (!profiles.length) return;
     const kinds: ('pup' | 'hs')[] = ['pup'], hasK = profiles.some(x => bandConfig(x.grade).band === 'K');
-    const needs = bank ? [...new Set(profiles.map(x => x.grade))].map(g => ({ grade: g, subjects: [...new Set(questionsOfGrade(bank, g).map(q => q.subject))] })) : [];
     const noBg = __TEST_HOOKS__ && !!(window as unknown as { __zyNoOfflineCache?: boolean }).__zyNoOfflineCache;
-    const runBg = () => { void import('./fx/sheets').then(m => m.prefetchAll(undefined, kinds)).catch(() => {}).then(() => import('./offlineCache').then(m => m.cacheForOffline(needs))).catch(() => {}); };
+    const runBg = () => {
+      const b = bankRef.current, needs = [...new Set(profilesRef.current.map(x => x.grade))].filter(g => b.builtin[g]).map(g => ({ grade: g, subjects: [...new Set(questionsOfGrade(b, g).map(q => q.subject))] }));
+      void import('./fx/sheets').then(m => m.prefetchAll(undefined, kinds)).catch(() => {}).then(() => import('./offlineCache').then(m => m.cacheForOffline(needs))).catch(() => {});
+    };
     const cacheVoiceForOffline = () => import('./offlineCache').then(m => m.cacheVoiceForOffline()).catch(() => {});
     const t = navigator.onLine ? setTimeout(() => { if (!noBg) runBg(); }, 8000) : undefined;
     const tv = navigator.onLine ? setTimeout(() => { if (hasK && !noBg) void cacheVoiceForOffline(); }, 3000) : undefined;
     const on = () => { if (!noBg) { runBg(); if (hasK) void cacheVoiceForOffline(); } }; window.addEventListener('online', on);
     return () => { clearTimeout(t); clearTimeout(tv); window.removeEventListener('online', on); };
-  }, [profileGradesKey, !!bank]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileGradesKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const replay = !!p && (!p.tutorialDone || !!settings.tutorialReplay?.[p.id]), onlyCard3 = !!p && !replay && cfg?.battle === 'full' && !p.tutorialV036, needTutorial = replay || onlyCard3;
   const finishTutorial = () => {
@@ -406,8 +437,9 @@ export default function App() {
 
   const gradeVolSig = profiles.map(x => `${x.id}:${x.grade}:${x.volumes?.length ?? -1}:${x.volsKnown?.length ?? 0}`).join('|');
   useEffect(() => {
-    if (!bank || !profilesRef.current.length) return; let ch = false;
+    if (!profilesRef.current.length) return; let ch = false;
     const nx = profilesRef.current.map(x => {
+      if (!bank.builtin[x.grade]) return x;
       const qs = questionsOfGrade(bank, x.grade), r = syncNewVolumes(x, [...new Set(qs.map(q => q.volume))]);
       if (!r) return x; ch = true;
       const labels = r.added.map(v => volLabel(v, [...new Set(qs.filter(q => q.volume === v).map(q => q.subject))]));
@@ -509,7 +541,7 @@ export default function App() {
     if (!__DEV_NO_PIN__ && !viaPin && st.pinHash && !st.switchNoPin && ps.length > 1 && rt.addedPid !== pp.id) { setScreen({ s: 'gate', next: 'pick', pick: pp.id }); return; }
     if (!__DEV_NO_PIN__ && why === 'user' && !viaPin && !st.pinHash && !st.pinNudged && ps.length > 1 && prevPid && prevPid !== pp.id) { setPinNudge(pp); return; }
     rt.addedPid = undefined;
-    const [pr, sk, wr, ans] = await Promise.all([S.loadProgress(pp.id), S.loadSkills(pp.id), wrongOf(pp.id), answersOf(pp.id)]);
+    const [pr, sk, wr, ans] = await Promise.all([S.loadProgress(pp.id), S.loadSkills(pp.id), wrongOf(pp.id), answersOf(pp.id), ensureGrades([pp.grade])]);
     if (stale()) { logNav(screenRef.current.s, screenRef.current.s, `pickProfile(${pp.name}) 作废：有更新的导航`); return; }
     writeLS('zy.lastPlayer', { pid: pp.id, day: today });
     setPid(pp.id); setViewGrade(undefined); setLastPid(pp.id); setChapterIdx(0);
@@ -526,7 +558,7 @@ export default function App() {
     if (!curP) return;
     if (!prof && g === (viewGrade ?? curP.grade) && screenRef.current.s === 'grade') return setScreen({ s: 'map' });
     if (!__DEV_NO_PIN__ && ((needsGate(curP.grade, g) && !gateOk) || (!gateOk && !prof && (viewGrade ?? curP.grade) !== g && st.pinHash && !st.switchNoPin))) return setScreen({ s: 'gate-grade', g });
-    setViewGrade(g, curP.id); setChapterIdx(0);
+    setViewGrade(g, curP.id); setChapterIdx(0); void ensureGrades([g]);
     patchProfile(curP.id, x => ({ ...x, lastGrade: g }));
     try { localStorage.setItem('zy-lastGrade-' + curP.id, g); } catch { /* */ }
     const ch = allowedChars(g), has = [curP.charIds?.[bandConfig(g).chars], curP.charIds?.pups, curP.charId].map(resolvePlayableChar).some(c => c && ch.some(x => x.id === c.id));
@@ -594,8 +626,8 @@ export default function App() {
   }
   const nextLevelOf = (level: Level) => { if (level.term) return undefined; const ch = chapters.find(c => c.subject === level.chapter), i = ch?.levels.findIndex(l => l.id === level.id) ?? -1; return ch && i >= 0 ? ch.levels[i + 1] : undefined; };
   const flagQ = (q: Question) => { const nf = { ...flags, [q.key]: (flags[q.key] ?? 0) + 1 }; setFlags(nf); S.saveFlags(nf); };
-  const startReview = (keys: string[]) => { if (myRemaining <= 0) { setTimeUpNote(true); return; } const qs = keys.map(k => bank!.byKey.get(k)).filter((q): q is Question => !!q); if (qs.length) { rt.mastered = 0; setScreen({ s: 'review', qs, nonce: Date.now() }); } };
-  const labQsOf = useCallback((g: GradeKey) => bank ? questionsOfGrade(bank, g) : [], [bank]);
+  const startReview = (keys: string[]) => { if (myRemaining <= 0) { setTimeUpNote(true); return; } const run = () => { const qs = keys.map(k => bankRef.current.byKey.get(k)).filter((q): q is Question => !!q); if (qs.length) { rt.mastered = 0; setScreen({ s: 'review', qs, nonce: Date.now() }); } }; const gs = gradesOfKeys(keys); if (gs.some(g => !bankRef.current.builtin[g])) void ensureGrades(gs).then(run); else run(); };
+  const labQsOf = useCallback((g: GradeKey) => questionsOfGrade(bank, g), [bank]);
 
   const gateCommon = {
     allHints: profiles.map(x => x.pinVault?.pinHint?.a).filter((a): a is string => !!a), settings, hasProgress: profiles.length > 0,
@@ -617,7 +649,7 @@ export default function App() {
       {!tabActive && <div className="tab-inactive" data-testid="tab-inactive"><div className="p-card wide-panel"><h2>已在别处打开</h2><p>知识勇者在这台设备的另一个标签页 / 窗口里打开了。为了不把数据弄乱，这里先停下。</p><button className="btn big-sq" data-testid="tab-takeover" onClick={() => { claimTab(); logReload('tab-takeover', screenRef.current.s); location.reload(); }}>在这里继续</button></div></div>}
       {portrait && !tipGone && !(phonePortrait && (screen.s === 'battle' || screen.s === 'review')) && <div className="portrait-tip" data-testid="portrait-tip" aria-hidden onAnimationEnd={() => setTipGone(true)}>横过来玩更舒服哦 ↻</div>}
       <SysBars items={[
-        [clock.locked && ['profiles', 'map'].includes(screen.s), 'warn-bar inflow', 'clock-lock', <>⏰ 平板时间好像被调过了，请爸爸妈妈确认一下 <button className="chip" onClick={() => setScreen({ s: __DEV_NO_PIN__ ? 'parent' : 'gate' })}>家长解锁</button></>],
+        [clock.locked && ['profiles', 'map'].includes(screen.s), 'warn-bar inflow', 'clock-lock', <>⏰ 平板时间好像被调过了，请爸爸妈妈确认一下 <button className="chip" onClick={openParent}>家长解锁</button></>],
         [exitNote && (screen.s === 'profiles' || (screen.s === 'map' && !interrupted)), 'warn-bar inflow', 'exit-note', `ℹ️ ${exitNote}（点此关闭）`, () => setExitNote(undefined)],
       ]} />
       {electBar && screen.s === 'map' && electBar.pid === pid && <div className="sys-bar ok-bar inflow" role="status" data-testid="elect-note" onClick={() => setElectBar(null)}>ℹ️ {electMapNote(electBar.n)}（点此关闭）</div>}
@@ -668,7 +700,7 @@ export default function App() {
 
       {screen.s === 'profiles' && (
         <ProfileSelect profiles={profiles} remaining={Object.fromEntries(profiles.map(x => [x.id, remaining(x.id)]))} bonus={Object.fromEntries(profiles.map(x => [x.id, bonusShown(usage[x.id], today)]))} bonusCancelled={Object.fromEntries(profiles.map(x => [x.id, bonusCancelledShown(usage[x.id]?.[today])]))}
-          onPick={pickProfile} onParent={() => setScreen({ s: __DEV_NO_PIN__ ? 'parent' : 'gate' })} canAdd={profiles.length < DESIGN.maxProfiles} adding={!!screen.adding}
+          onPick={pickProfile} onParent={openParent} canAdd={profiles.length < DESIGN.maxProfiles} adding={!!screen.adding}
           onAddRequest={() => setScreen(__DEV_NO_PIN__ ? { s: 'profiles', adding: true } : { s: 'gate', next: 'add' })} onAddClose={() => setScreen({ s: 'profiles' })}
           onAdd={np => { setProfiles(ps => [...ps, np]); setLastPid(np.id); rt.addedPid = np.id; writeLS('zy.lastPlayer', { pid: np.id, day: today }); setScreen({ s: 'profiles' }); }} />
       )}
@@ -676,24 +708,24 @@ export default function App() {
         <CharSelect cfg={cfg} current={p.charId} subjects={chapters.map(c => c.subject)} onBack={() => p.charId ? setScreen({ s: 'map' }) : goHome()}
           onPick={c => { patchProfile(p.id, x => ({ ...x, charId: c.id, charIds: { ...x.charIds, [cfg.chars]: c.id, pups: c.id } })); const then = screen.then; setScreen({ s: 'map' }); if (then) setPendingStart(then); }} />
       )}
-      {screen.s === 'map' && cfg && p && (
+      {screen.s === 'map' && cfg && p && (bankLoading && !bank.builtin[p.grade] ? <div className="center-screen"><p className="sub">正在加载题库…</p></div> : (
         <MapScreen p={p} cfg={cfg} chapters={chapters} termLevels={kTermLevels} progress={progress} wrong={wrong} remaining={myRemaining} bonus={pid ? bonusShown(usage[pid], today) : 0} bonusCancelled={pid ? bonusCancelledShown(usage[pid]?.[today]) : false}
           c={char} chapterIdx={chapterIdx} setChapterIdx={setChapterIdx} onLevel={startLevel} onBack={goHome} onSwitchGrade={() => setScreen({ s: 'grade', stage: stageOf(p.grade) })}
-          onWrongBook={() => setScreen({ s: 'wrongbook' })} onChar={() => setScreen({ s: 'char' })} onReview={() => startReview(wrong.filter(e => isDue(e)).sort((a, b) => a.due.localeCompare(b.due)).slice(0, 10).map(e => e.qkey))} />
-      )}
+          onWrongBook={() => { const gs = gradesOfKeys(wrong.map(e => e.qkey)); if (gs.length) void ensureGrades(gs); setScreen({ s: 'wrongbook' }); }} onChar={() => setScreen({ s: 'char' })} onReview={() => startReview(wrong.filter(e => isDue(e)).sort((a, b) => a.due.localeCompare(b.due)).slice(0, 10).map(e => e.qkey))} />
+      ))}
       {screen.s === 'result' && cfg && char && (
         <ResultScreen kind={screen.level.kind} kTerm={screen.r.term} kMon={screen.r.kMon} endReason={screen.r.endReason} chalHint={chalCostStar(screen.r)} exhausted={!!screen.r.exhausted} prevBest={screen.prevBest} capped={screen.capped} playN={screen.playN} half={screen.r.half}
           cfg={cfg} c={char} win={screen.r.win} stars={screen.stars} best={screen.best} correct={screen.r.correct} total={screen.r.total} kinder={screen.r.kinder} retreat={screen.r.retreat} quit={screen.r.quit} turns={screen.r.turns}
           newlyMastered={screen.mastered} timeUp={myRemaining <= 0} forcedTimeUp={!!screen.r.timeUp} onAgain={() => startLevel(screen.level)} onMap={() => setScreen({ s: 'map' })}
           onNext={screen.r.win && !screen.r.timeUp && nextLevelOf(screen.level) ? () => startLevel(nextLevelOf(screen.level)!) : undefined} />
       )}
-      {screen.s === 'wrongbook' && bank && <WrongBookScreen wrong={wrong} byKey={bank.byKey} onBack={() => setScreen({ s: 'map' })} onReview={startReview} timeUp={myRemaining <= 0} />}
+      {screen.s === 'wrongbook' && <WrongBookScreen wrong={wrong} byKey={bank.byKey} onBack={() => setScreen({ s: 'map' })} onReview={startReview} timeUp={myRemaining <= 0} />}
       {screen.s === 'review' && <ReviewSession key={screen.nonce} questions={screen.qs} onAnswer={(q, ok, a) => onAnswer(q, ok, a, true)} onDone={(right, total) => { flushMastered(); setScreen({ s: 'review-done', right, total }); }} />}
       {screen.s === 'review-done' && <div className="center-screen"><div className="big-emoji xl">📕</div><h1>复习完成</h1><p className="sub" data-testid="review-stats">答对 {screen.right} / {screen.total} 题</p><div className="row gap24"><button className="btn ghost" onClick={() => setScreen({ s: 'wrongbook' })}>看错题本</button><button className="btn" onClick={() => setScreen({ s: 'map' })}>回地图</button></div></div>}
 
       <Suspense fallback={<div className="center-screen"><p className="sub">正在加载…</p></div>}>
         {screen.s === 'gate' && <ParentGate {...gateCommon} purpose={screen.next === 'add' ? '添加孩子需要家长确认' : undefined} onOk={() => { if (screen.next === 'pick') { const pp = profiles.find(x => x.id === screen.pick); if (pp) { void pickProfile(pp, true); return; } } setScreen(screen.next === 'add' ? { s: 'profiles', adding: true } : { s: 'parent' }); }} onCancel={() => { setPid(undefined); setScreen({ s: 'profiles' }); }} />}
-        {screen.s === 'parent' && bank && <ParentSettings currentPid={lastPid} settings={settings} setSettings={setSettings} profiles={profiles} setProfiles={setProfiles} bank={bank} reloadBank={reloadBank} usage={usage} setUsage={setUsage} skills={allSkills} flags={flags} clockLocked={clock.locked} unlockClock={() => unlockClock(false)} resetTiming={() => unlockClock(true)} remainingOf={remaining} onClose={() => { setPid(undefined); setScreen({ s: 'profiles' }); }} />}
+        {screen.s === 'parent' && (!allBanksDone ? <div className="center-screen"><p className="sub" data-testid="bank-loading">正在加载全部年级题库… {loadPct}%</p></div> : <ParentSettings currentPid={lastPid} settings={settings} setSettings={setSettings} profiles={profiles} setProfiles={setProfiles} bank={bank} reloadBank={reloadBank} usage={usage} setUsage={setUsage} skills={allSkills} flags={flags} clockLocked={clock.locked} unlockClock={() => unlockClock(false)} resetTiming={() => unlockClock(true)} remainingOf={remaining} onClose={() => { setPid(undefined); setScreen({ s: 'profiles' }); }} />)}
         {(screen.s === 'grade' || screen.s === 'stage') && p0 && <GradePick stage={screen.s === 'grade' ? screen.stage : stageOf(vg ?? p0.grade)} who={`${p0.avatar} ${p0.name} · ${GRADE_LABEL[p0.grade]}档案`} current={vg ?? p0.grade} profileGrade={p0.grade} needPin={!__DEV_NO_PIN__ && !!settings.pinHash} onBack={() => setScreen({ s: 'map' })} onPick={g => enterGrade(g)} />}
         {screen.s === 'gate-grade' && p0 && <ParentGate {...gateCommon} purpose={screen.g === p0.grade ? `切换年级需要家长确认（回到${GRADE_LABEL[p0.grade]}）` : `去${GRADE_LABEL[screen.g]}需要家长确认（${p0.name}的档案是${GRADE_LABEL[p0.grade]}）`} onOk={() => enterGrade(screen.g, true)} onCancel={() => setScreen({ s: 'grade', stage: stageOf(vg ?? p0.grade) })} />}
         {screen.s === 'battle' && cfg && char && p && needTutorial && (cfg.battle === 'kinder' ? <KinderTutorial c={char} onDone={finishTutorial} /> : <StdTutorial cfg={cfg} onDone={finishTutorial} onlyCard3={onlyCard3} />)}
@@ -704,7 +736,7 @@ export default function App() {
           : <StdBattle key={screen.nonce} {...battleCommon} title={screen.level.name} g1NoLimit={settings.g1NoLimit} onFlag={flagQ} />)}
       </Suspense>
       {phonePortrait && (screen.s === 'battle' || screen.s === 'review') && <RotateOverlay kinder={cfg?.band === 'K'} pic={char ? <Sprite c={char} /> : undefined} />}
-      {BossLab && bank && <Suspense fallback={null}><BossLab qsOf={labQsOf} /></Suspense>}
+      {BossLab && <Suspense fallback={null}><BossLab qsOf={labQsOf} onEnsureAll={ensureAllBanks} /></Suspense>}
     </div>
   );
 }

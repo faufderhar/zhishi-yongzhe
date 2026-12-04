@@ -3,7 +3,7 @@ import { VERSION_LABEL } from '../version';
 import { fillKind, sciOf } from '../game/inputKind';
 import { KINDER_LOCK_VOICE, HAPPY_TOTAL_LINE } from '../game/voiceLines';
 import { skinFor, kinderMon } from '../game/monsterSkin';
-import { Stars, Keypad, Modal, TEST_DOM, fmtMin, NameCount, NAME_MAX, pasteTooLong } from './common';
+import { Stars, Sprite, Keypad, Modal, TEST_DOM, fmtMin, NameCount, NAME_MAX, pasteTooLong } from './common';
 import type { KMonOut } from './Battle';
 import { qbanUrl, QBAN_CLOUD } from '../game/kinderQban';
 import { TERM_TEXT, TERM_KEYS, TERM_IMG, TERM_NAME, TERM_MEDAL_NAME, termOpen, termBlocker, termSlots, termHintKey, type TermNo } from '../game/kinderTerm';
@@ -33,9 +33,7 @@ const BASE = () => import.meta.env?.BASE_URL ?? './';
 
 export const readLS = <T,>(k: string, fb: T): T => { try { const s = localStorage.getItem(k); return s === null ? fb : JSON.parse(s) as T; } catch { return fb; } };
 export const writeLS = (k: string, v: unknown) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* */ } };
-export const Sprite = ({ c, className }: { c: Character; className?: string }) => (
-  <picture>{c.webp && <source srcSet={c.webp} type="image/webp" />}<img className={className} src={c.img} alt={c.name} draggable={false} /></picture>
-);
+export { Sprite };
 
 function useLongPress(ms: number) {
   const ref = useRef(0);

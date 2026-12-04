@@ -5,7 +5,7 @@ import { fillKind } from '../game/inputKind';
 import { stemOf, reviewGate, reviewAllowed } from '../game/adaptive';
 import { Tex } from '../Tex';
 import { TIP_TEXT, rulesFor, playRageDrum, type TipKey } from './rules';
-import { Bar, Modal } from './common';
+import { Bar, Modal, downloadFile } from './common';
 import { judge, ttsText, type Question } from '../game/questions';
 import { drawNext, normStem, bossTiered, unseen, refill, REPEAT_CAP } from '../game/draw';
 import { pickHarder, anyHarder } from '../game/harder';
@@ -25,7 +25,7 @@ import { sleep } from '../fx/motion';
 import { softFor } from '../game/monsterSkin';
 import { rotateLock, isInactive } from '../runtimeFlags';
 import { usePauseOnHide } from './Battle';
-import { AnswerFeedback, BattleStage, InfoModal, PauseOverlay, PerfectMeter, QuestionInput, QuestionTimer, ansAttr, downloadBlob, isModalOpen, lethalFast, monPrefix, resolveMon, useBattleEnv, useBattleKeys, useDirector, type BattleProps } from './battleShared';
+import { AnswerFeedback, BattleStage, InfoModal, PauseOverlay, PerfectMeter, QuestionInput, QuestionTimer, ansAttr, isModalOpen, lethalFast, monPrefix, resolveMon, useBattleEnv, useBattleKeys, useDirector, type BattleProps } from './battleShared';
 
 type Phase = 'pre' | 'chal' | 'cards' | 'bet' | 'question' | 'anim' | 'feedback' | 'revive-ask' | 'revive-q' | 'retreat';
 const isMulti = (q: Question) => (q as Question & { steps?: unknown[] }).steps?.length;
@@ -83,7 +83,7 @@ export function RoundBattle({
   const exportBossLog = (ext: 'json' | 'csv') => {
     if (!__TEST_HOOKS__ || !bossLog.current) return;
     const log = (window as unknown as { __zyBossLog?: { rounds: BossLogRound[] } }).__zyBossLog; if (!log) return;
-    downloadBlob(logFileName(questions[0]?.grade ?? '', String(unit ?? title ?? 'level').replace(/[^\w\u4e00-\u9fff-]+/g, '_'), ext), ext === 'json' ? JSON.stringify(log, null, 1) : '\ufeff' + toCSV(log.rounds), ext === 'json' ? 'application/json' : 'text/csv');
+    downloadFile(logFileName(questions[0]?.grade ?? '', String(unit ?? title ?? 'level').replace(/[^\w\u4e00-\u9fff-]+/g, '_'), ext), ext === 'json' ? JSON.stringify(log, null, 1) : '\ufeff' + toCSV(log.rounds), ext === 'json' ? 'application/json' : 'text/csv');
   };
   const [phase, setPhase] = useState<Phase>('pre'), [pop, setPop] = useState<'' | 'ring' | 'intent' | 'rules'>(''), [ringE, setRingE] = useState<number | null>(null);
   const [cards, setCards] = useState<Record<CardKind, Question> | null>(null), [card, setCard] = useState<CardKind>('std'), [hoverCard, setHoverCard] = useState<CardKind>('std');

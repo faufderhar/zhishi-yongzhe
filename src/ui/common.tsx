@@ -1,5 +1,7 @@
 import { useRef, useEffect, useState, type ReactNode } from 'react';
 import { addNumKey, press, physKey, type Burst } from '../game/keypad';
+import type { Character } from '../game/characters';
+import { appReduceMotion, setAppReduceMotion } from '../fx/motion';
 import { battlePaused, rotateLock, isInactive } from '../runtimeFlags';
 import { speak } from '../tts';
 
@@ -31,6 +33,13 @@ export function Bar({ label, v, max, cls, preview }: { label: string; v: number;
 }
 export function Stars({ n, max = 3, size }: { n: number; max?: number; size?: number }) {
   return <span className="stars" style={size ? { fontSize: size } : undefined}>{Array.from({ length: max }, (_, i) => <span key={i} className={i < n ? 'on' : 'off'}>★</span>)}</span>;
+}
+export const Sprite = ({ c, className }: { c: Character; className?: string }) => (
+  <picture>{c.webp && <source srcSet={c.webp} type="image/webp" />}<img className={className} src={c.img} alt={c.name} draggable={false} /></picture>
+);
+export function ReduceToggle() {
+  const [on, setOn] = useState(appReduceMotion());
+  return <label className="toggle-line"><input type="checkbox" data-testid="reduce-motion" checked={on} onChange={e => { setAppReduceMotion(e.target.checked); setOn(e.target.checked); }} /> 减少动画（不晃屏、不冲刺）</label>;
 }
 export function Modal({ children, onClose }: { children: ReactNode; onClose?: () => void }) {
   const downOnBack = useRef(false), onCloseRef = useRef(onClose); onCloseRef.current = onClose;
