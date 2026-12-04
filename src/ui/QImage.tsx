@@ -8,7 +8,6 @@ export function QImage({ image, fallback, cls }: { image?: string; fallback: Rea
   if (r.kind === 'shape') return <span className={`${cls} shape-img`} data-testid="shape-img" data-shape={r.shape} role="img" aria-label={typeof fallback === 'string' ? fallback : ''} dangerouslySetInnerHTML={{ __html: shapeSvg(r.known ? r.shape : '?', r.color) }} />;
   return <img className={cls} src={r.src} alt="" loading="lazy" decoding="async" onError={() => setBad(true)} />;
 }
-
 export function CountVisual({ v }: { v?: { emoji?: string; item?: string; count?: number; label?: string } }) {
   if (!v || !(Number(v.count) > 0)) return null;
   const e = v.emoji || v.item || '⭐', n = Math.min(20, Number(v.count));
