@@ -17,7 +17,7 @@ import { logRound, summarize, toCSV, logFileName, type BossLogRound, type BossLo
 import { cardOut, CARDS, PERFECT_FRACTION, PERFECT_NOLIMIT_SEC, REVIVE, ENERGY_CAP, FOCUS_MAX, HURT_CAP } from '../game/balance';
 import type { Character } from '../game/characters';
 import { usePauseOnHide } from './Battle';
-import { ANIM_WAIT, AnswerFeedback, BattleArena, BattleHud, InfoModal, Modal, PauseOverlay, PerfectMeter, QuestionInput, Tex, ansAttr, answerFeedback, canSubmit, downloadFile, fillKind, lethalFast, listen, pendingTag, raceAnim, sleep, softFor, speak, testWin, timeLimitFor, useAutoTts, useBattleEnv, useBattleKeys, useDirector, useMon, useSubmitRef, type BattleProps } from './battleShared';
+import { ANIM_WAIT, AnswerFeedback, BattleArena, BattleHud, InfoModal, Modal, PauseOverlay, PerfectMeter, QuestionInput, Tex, ansAttr, answerFeedback, canSubmit, downloadFile, fillKind, lethalFast, listen, pendingTag, raceAnim, sleep, softFor, speak, testWin, timeLimitFor, useAutoTts, useBattleEnv, useBattleKeys, useDirector, useLatestCb, useMon, useSubmitRef, type BattleProps } from './battleShared';
 type Phase = 'pre' | 'chal' | 'cards' | 'bet' | 'question' | 'anim' | 'feedback' | 'revive-ask' | 'revive-q' | 'retreat';
 type CardView = { k: CardKind; q: Question; ct: ReturnType<typeof cardTacticalTag>; est: number; wagerEst: number; info?: DmgInfo };
 const isMulti = (q: Question) => (q as Question & { steps?: unknown[] }).steps?.length, isSingle = (x: Question) => !isMultiSel(x) && !isMulti(x);
@@ -66,7 +66,7 @@ export function RoundBattle({
   usePauseOnHide(setPaused, paused);
   const D = useDirector(false, c, 0.75, hs, { skin, soft: softFor(cfg.band) }), falling = view.p <= 0 || view.m <= 0;
   const result = (s: RState) => ({ endReason: s.over === 'lose' ? (R.reviveFailed ? 'reviveFail' as const : 'hp0' as const) : undefined, exhausted: s.over === 'retreat' && R.exhausted, win: s.over !== 'lose' || !cfg.canFail, retreat: s.over === 'retreat', turns: s.turn, correct: R.correct, half: R.half, total: R.total, revived: s.revived, hpPct: s.playerMax ? s.playerHp / s.playerMax : 1, wrongKeys: R.wrongQs.map(x => x.key), chalNeed: chalNeedOf(mode, kind, chalSeen.current), chalRight: R.chalRight });
-  const quitNow = useCallback(() => { if (R.ending) return; R.ending = true; if (__TEST_HOOKS__) writeBossLog(bsRef.current, '退出'); if (!R.total) { onQuit(); return; } onEnd({ ...result(bsRef.current), win: false, retreat: false, quit: true }); }, []);
+  const quitNow = useLatestCb(() => { if (R.ending) return; R.ending = true; if (__TEST_HOOKS__) writeBossLog(bsRef.current, '退出'); if (!R.total) { onQuit(); return; } onEnd({ ...result(bsRef.current), win: false, retreat: false, quit: true }); });
   const { later } = useBattleEnv(paused, () => { if (R.ending) return; R.ending = true; const s = bsRef.current, won = s.over === 'win'; if (__TEST_HOOKS__) writeBossLog(s, won ? undefined : '超时'); onEnd({ ...result(s), win: won, retreat: false, timeUp: !won }); }, bs.seg, c.major);
   useEffect(() => { if (__TEST_HOOKS__ && testWin().__zyTest) testWin().__zyPlaySkill = id => { const k = skillById(id); return k ? D.dir.current?.playSkill(k, { kinder: k.seg === 'K' }) : undefined; }; }, []);
   const P = (phase === 'anim' || phase === 'feedback') && ui.ansSide ? ui.ansSide === 'P' : bs.side === 'P', il = useMemo(() => intentLabel(bs), [bs]);
@@ -132,7 +132,7 @@ export function RoundBattle({
   useEffect(() => { R.busy = false; }, [phase, rv?.i, rv?.tries, cq?.key]); if (lab) lab.cur = asking ? cq : undefined; useAutoTts(cq, asking, cfg.autoTTS);
   const finish = async (s: RState, played = false) => { if (R.ending) return; R.ending = true; patch({ ending: true }); const r = result(s); setPhase('anim'); if (__TEST_HOOKS__) writeBossLog(s); if (s.over !== 'retreat' && !played) await raceAnim(() => r.win ? D.dir.current?.victory() : D.dir.current?.defeat(), 450); if (D.alive.current) onEnd(r); };
   async function retreat(s: RState) { setBs({ ...s, over: 'retreat' }); setPhase('retreat'); await sleep(1200); if (D.alive.current && !R.ending) void finish({ ...s, over: 'retreat' }); }
-  const cardsRef = useRef(cards); cardsRef.current = cards; const pickCard = useCallback((k: CardKind) => { const cs = cardsRef.current; if (!cs) return; setCard(k); patch({ q: reveal(cs[k]), consol: isConsolidating(tierRef.current) && cs[k].difficulty < tierRef.current.base }); setPhase('question'); }, []);
+  const pickCard = useLatestCb((k: CardKind) => { if (!cards) return; setCard(k); patch({ q: reveal(cards[k]), consol: isConsolidating(tierRef.current) && cards[k].difficulty < tierRef.current.base }); setPhase('question'); });
   const { onTimeout, onSubmitQ } = useSubmitRef(val => {
     if (!cq || !canSubmit(R.busy, R.ending, paused, val)) return;
     if (phase === 'question') patch({ ansSide: bs.side as 'P' | 'M' });
@@ -182,7 +182,7 @@ export function RoundBattle({
       setPhase('feedback'); if (!full) later(() => patch({ canNext: true }), 2000);
     });
   });
-  const next = useCallback(() => { const s = bsRef.current; if (s.over === 'lose') { if (canRevive(s)) setPhase('revive-ask'); else void finish(s); return; } if (s.over === 'retreat') void retreat(s); else if (s.over) void finish(s); else prepareTurn(s); }, []);
+  const next = useLatestCb(() => { const s = bsRef.current; if (s.over === 'lose') { if (canRevive(s)) setPhase('revive-ask'); else void finish(s); return; } if (s.over === 'retreat') void retreat(s); else if (s.over) void finish(s); else prepareTurn(s); });
   if (__TEST_HOOKS__ && testWin().__zyTest) testWin().__zyAnswer = () => cq?.answer[0];
   useBattleKeys(!(paused || pop || betHint), phase === 'feedback' && ui.canNext ? next : null, phase === 'chal' ? hard => { if (!hard || R.hardQ) chooseChal(hard); } : null);
   const qEst = useMemo(() => {

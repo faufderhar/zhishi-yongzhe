@@ -62,7 +62,8 @@ export function useBattleEnv(paused: boolean, onForceEnd: () => void, seg: Param
   useEffect(() => { preloadSkillArt(skillsFor(seg, major)); }, [seg, major]); return useTimers();
 }
 export const useAutoTts = (q: Question | undefined, active: boolean, on: boolean, keys?: (q: Question) => string[]) => { useEffect(() => { const t = q && on && active ? ttsText(q) : ''; if (t) speak(t, q!.subject === '英语' ? 'en' : 'zh-CN', keys ? { id: q!.id, keys: keys(q!) } : undefined); }, [q?.key, active]); };
-export const useSubmitRef = (submit: (v: string) => void) => { const ref = useRef(submit); ref.current = submit; return { onTimeout: useCallback(() => ref.current(''), []), onSubmitQ: useCallback((v: string) => ref.current(v), []) }; };
+export const useLatestCb = <A extends unknown[], R>(fn: (...a: A) => R) => { const ref = useRef(fn); ref.current = fn; return useCallback((...a: A) => ref.current(...a), []); };
+export const useSubmitRef = (submit: (v: string) => void) => { const onSubmitQ = useLatestCb(submit); return { onTimeout: useCallback(() => onSubmitQ(''), [onSubmitQ]), onSubmitQ }; };
 export const lethalFast = (lethal: boolean, run: (hit: () => void) => Promise<void> | undefined) => () => { let hit = NOOP; const p = new Promise<void>(r => { hit = r; }), a = run(hit); return lethal ? Promise.race([a, p.then(() => sleep(120))]) as Promise<void> : a; };
 export function useKFit(stage: RefObject<HTMLDivElement | null>, dash?: { wrap: RefObject<HTMLDivElement | null>; enabled: boolean; max: number; dep?: string }) {
   useLayoutEffect(() => {

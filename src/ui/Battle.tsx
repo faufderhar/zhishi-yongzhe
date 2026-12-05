@@ -16,7 +16,7 @@ import { hasVoice, voiceKey, expectVoiceText, afterVoice, speechMs } from '../tt
 import { HOME_LINE } from '../game/voiceLines';
 import { softBump } from '../feedback';
 import { onTabActive } from '../tabGuard';
-import { ANIM_WAIT, AnswerFeedback, BOSS_CROWN, BattleArena, BattleHud, HoldButton, InfoModal, PauseOverlay, QBAN_CLOUD, QuestionInput, Sprite, TEST_DOM, Tex, ansAttr, answerFeedback, canSubmit, fillKind, lethalFast, listen, pendingTag, preloadQban, qbanUrl, raceAnim, sleep, softFor, speak, timeLimitFor, useAutoTts, useBattleEnv, useBattleKeys, useDirector, useKFit, useMon, useSubmitRef, type BattleProps, type KMonOut } from './battleShared';
+import { ANIM_WAIT, AnswerFeedback, BOSS_CROWN, BattleArena, BattleHud, HoldButton, InfoModal, PauseOverlay, QBAN_CLOUD, QuestionInput, Sprite, TEST_DOM, Tex, ansAttr, answerFeedback, canSubmit, fillKind, lethalFast, listen, pendingTag, preloadQban, qbanUrl, raceAnim, sleep, softFor, speak, timeLimitFor, useAutoTts, useBattleEnv, useBattleKeys, useDirector, useKFit, useLatestCb, useMon, useSubmitRef, type BattleProps, type KMonOut } from './battleShared';
 export * from './battleShared'; export { MONSTER };
 export const K_WAIT = { endMax: 10000, nextCap: 3500, endCap: 4000, margin: 600, finMs: 3000, nextMax: 4000 };
 export const kWaitCap = (base: number, ms: number) => Math.max(base, Math.round(ms) > 0 ? Math.round(ms) + K_WAIT.margin : 0), kCorrectLine = (o: { last: boolean; praise: string; skillLine: string; friendLine: string }) => o.last ? o.skillLine + o.friendLine : (o.skillLine || o.praise);
@@ -175,7 +175,7 @@ export function StdBattle({ unit, cfg, c, kind, title, questions, extra, review,
   const [ui, setUi] = useState({ fb: undefined as { ok: boolean; text: string; dealt?: number; taken?: number } | undefined, canNext: true, picked: undefined as string | undefined, flagged: false, ending: false });
   const rt = useRef({ skRoll: newRoll() as SkillRoll, extraLeft: extra.filter(q => !questions.some(x => x.key === q.key)).slice(0, Math.ceil(questions.length * EXTRA_QUESTION_FACTOR)), correct: 0, total: 0, wrong: [] as string[], busy: false, ending: false, bs }).current;
   rt.bs = bs; const elapsedRef = useRef(0), D = useDirector(false, c, 0.75, false, { skin, soft: softFor(cfg.band) });
-  const endWith = (win: boolean, x: { quit?: boolean; timeUp?: boolean } = {}) => onEnd({ win, ...x, correct: rt.correct, half: 0, total: rt.total, revived: false, wrongKeys: rt.wrong }), quitNow = useCallback(() => { if (rt.ending) return; rt.ending = true; if (!rt.total) { onQuit(); return; } endWith(false, { quit: true }); }, []);
+  const endWith = (win: boolean, x: { quit?: boolean; timeUp?: boolean } = {}) => onEnd({ win, ...x, correct: rt.correct, half: 0, total: rt.total, revived: false, wrongKeys: rt.wrong }), quitNow = useLatestCb(() => { if (rt.ending) return; rt.ending = true; if (!rt.total) { onQuit(); return; } endWith(false, { quit: true }); });
   usePauseOnHide(setPaused, paused);
   const { later } = useBattleEnv(paused, () => { if (rt.ending) return; rt.ending = true; const won = rt.bs.over === 'win'; endWith(won, { timeUp: !won }); }, skSeg, c.major);
   const q = queue[idx], limit = q ? timeLimitFor(q, cfg.band, { g1NoLimit }) : 0, intent = intentOf(bs.turn), asking = phase === 'question', qKey = asking ? `q:${q?.key ?? ''}:${idx}` : '';
