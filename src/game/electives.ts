@@ -1,14 +1,10 @@
-export const ELECTIVE_FIRST = ['物理', '历史'] as const;
-export const ELECTIVE_SECOND = ['化学', '生物', '地理', '政治'] as const;
 export interface Electives { all?: true; first?: string; second?: string[] }
-export const ALL_SUBJECTS: Electives = { all: true };
+export const ELECTIVE_FIRST = ['物理', '历史'] as const, ELECTIVE_SECOND = ['化学', '生物', '地理', '政治'] as const, ALL_SUBJECTS: Electives = { all: true };
 export const needsElectives = (grade: string | undefined) => { const g = Number(grade); return Number.isFinite(g) && g >= 11; };
 export const isAllSubjects = (e: Electives | null | undefined) => !e || e.all === true || (!e.first && !(e.second?.length));
-export const electivesValid = (e: Electives | null | undefined) => !e || e.all === true
-  || (!!e.first && (ELECTIVE_FIRST as readonly string[]).includes(e.first) && Array.isArray(e.second) && e.second.length === 2 && new Set(e.second).size === 2 && e.second.every(s => (ELECTIVE_SECOND as readonly string[]).includes(s)));
+export const electivesValid = (e: Electives | null | undefined) => !e || e.all === true || (!!e.first && (ELECTIVE_FIRST as readonly string[]).includes(e.first) && Array.isArray(e.second) && e.second.length === 2 && new Set(e.second).size === 2 && e.second.every(s => (ELECTIVE_SECOND as readonly string[]).includes(s)));
 export function cleanElectives(v: unknown): Electives | undefined {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
-  const o = v as Record<string, unknown>; if (o.all === true) return { all: true };
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined; const o = v as Record<string, unknown>; if (o.all === true) return { all: true };
   const first = typeof o.first === 'string' && (ELECTIVE_FIRST as readonly string[]).includes(o.first) ? o.first : undefined;
   const second = Array.isArray(o.second) ? [...new Set(o.second.filter((s): s is string => typeof s === 'string' && (ELECTIVE_SECOND as readonly string[]).includes(s)))].slice(0, 2) : [];
   return !first && !second.length ? { all: true } : { ...(first ? { first } : {}), ...(second.length ? { second } : {}) };
